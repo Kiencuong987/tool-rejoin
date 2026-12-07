@@ -1,0 +1,22 @@
+{
+  "port": 8765,
+  "check_interval_sec": 5,
+  "heartbeat_timeout_sec": 75,
+  "grace_period_sec": 90,
+  "launch_stagger_sec": 15,
+  "stop_wait_sec": 1.5,
+  "status_print_sec": 20,
+  "log_file": "rejoin.log",
+  "auto_join_on_start": true,
+  "force_rejoin_on_start": false,
+  "auto_detect_identity": true,
+  "auto_discover_clones": true,
+  "login_with_cookie_on_start": false,
+  "verbose_ping": false,
+  "defaults": {
+    "place_id": "1234567890",
+    "private_server_code": "",
+    "join_url": ""
+  },
+  "accounts": []
+}
