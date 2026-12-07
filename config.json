@@ -4,6 +4,7 @@
   "heartbeat_timeout_sec": 75,
   "grace_period_sec": 90,
   "launch_stagger_sec": 15,
+  "open_app_wait_sec": 10,
   "stop_wait_sec": 1.5,
   "status_print_sec": 20,
   "log_file": "rejoin.log",

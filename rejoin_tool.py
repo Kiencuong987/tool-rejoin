@@ -2,6 +2,8 @@
 #!/usr/bin/env python3
 """Rooted Android 10 Roblox multi-clone auto-join & heartbeat watchdog (Termux)."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -419,6 +421,29 @@ def force_stop_package(pkg: str) -> None:
     run_root(f"am force-stop {shlex.quote(pkg)}", timeout=15)
 
 
+def open_app_only(pkg: str) -> tuple[bool, str]:
+    """Launch the cloned Roblox app's main launcher activity without joining a game yet."""
+    q_pkg = shlex.quote(pkg)
+    res_cmp = run_root(f"cmd package resolve-activity --brief {q_pkg}", timeout=10)
+    cmp_line = ""
+    if res_cmp.returncode == 0 and res_cmp.stdout.strip():
+        for line in reversed(res_cmp.stdout.splitlines()):
+            line = line.strip()
+            if "/" in line and not line.lower().startswith("priority"):
+                cmp_line = line
+                break
+
+    if cmp_line:
+        res = run_root(f"am start --user 0 -n {shlex.quote(cmp_line)}", timeout=20)
+        if res.returncode == 0 and "Error:" not in res.stdout and "Exception" not in res.stdout:
+            return True, res.stdout.strip()
+
+    res_mk = run_root(f"monkey -p {q_pkg} -c android.intent.category.LAUNCHER 1", timeout=20)
+    if res_mk.returncode != 0:
+        return False, (res_mk.stderr or res_mk.stdout).strip()
+    return True, res_mk.stdout.strip()
+
+
 def launch_package(pkg: str, join_url: str, activity: str = "") -> tuple[bool, str]:
     """Launch a specific cloned Roblox package directly into the target game URL."""
     q_url = shlex.quote(join_url)
@@ -439,9 +464,11 @@ def launch_package(pkg: str, join_url: str, activity: str = "") -> tuple[bool, s
 
 
 class WatchdogState:
-    def __init__(self, accounts: list[dict]):
+    def __init__(self, accounts: list[dict], config_path: str = ""):
         self.lock = threading.Lock()
         self.accounts = accounts
+        self.accounts_by_pkg: dict[str, dict] = {a["package"]: a for a in accounts}
+        self.config_path = config_path
         self.status: dict[str, dict] = {}
         self.alias_map: dict[str, str] = {}
 
@@ -453,13 +480,53 @@ class WatchdogState:
                 "rejoin_count": 0,
                 "last_reason": "init",
                 "extra": "",
+                "source": "",
             }
-            for key_field in ("package", "heartbeat_id", "user_id", "name"):
-                val = str(acc.get(key_field, "")).strip().lower()
-                if val:
-                    self.alias_map[val] = pkg
+            self._register_aliases_locked(acc)
 
-    def record_ping(self, identifier: str, user_id: str = "", pkg_hint: str = "", extra: str = "") -> tuple[bool, str]:
+    def _register_aliases_locked(self, acc: dict) -> None:
+        pkg = acc["package"]
+        for key_field in ("package", "heartbeat_id", "user_id", "name"):
+            val = str(acc.get(key_field, "")).strip().lower()
+            if val:
+                self.alias_map[val] = pkg
+
+    def _persist_bound_identity(self, pkg: str, username: str, user_id: str) -> None:
+        if not self.config_path or not os.path.exists(self.config_path):
+            return
+        try:
+            cfg = load_config(self.config_path)
+            updated = False
+            for entry in cfg.get("accounts", []):
+                if entry.get("package") == pkg:
+                    if username and not entry.get("heartbeat_id"):
+                        entry["heartbeat_id"] = username
+                        updated = True
+                    if user_id and not entry.get("user_id"):
+                        entry["user_id"] = user_id
+                        updated = True
+                    if username and (not entry.get("name") or str(entry.get("name")).startswith("Clone ")):
+                        entry["name"] = username
+                        updated = True
+            if updated:
+                save_config(self.config_path, cfg)
+        except Exception:
+            pass
+
+    def record_ping(
+        self,
+        identifier: str,
+        user_id: str = "",
+        pkg_hint: str = "",
+        extra: str = "",
+        source: str = "http",
+        ping_ts: float | None = None,
+    ) -> tuple[bool, bool, str]:
+        """Record a heartbeat. Returns (matched, is_first_after_launch, detail)."""
+        now = time.time()
+        ts = ping_ts if ping_ts is not None else now
+        auto_bound_info = None
+
         with self.lock:
             target_pkg = None
             for candidate in (pkg_hint, user_id, identifier):
@@ -468,14 +535,53 @@ class WatchdogState:
                     target_pkg = self.alias_map[key]
                     break
 
+            # Auto-bind neu --init chua doc duoc Name/UserId tu /data/data/<pkg>
+            if not target_pkg and (identifier or user_id):
+                unbound = []
+                for acc in self.accounts:
+                    p = acc["package"]
+                    st = self.status[p]
+                    if not acc.get("heartbeat_id") and not acc.get("user_id"):
+                        unbound.append((st["last_launch"], p, acc))
+                if not unbound and len(self.accounts) == 1:
+                    only = self.accounts[0]
+                    unbound.append((self.status[only["package"]]["last_launch"], only["package"], only))
+                if unbound:
+                    unbound.sort(key=lambda x: x[0], reverse=True)
+                    _, chosen_pkg, chosen_acc = unbound[0]
+                    target_pkg = chosen_pkg
+                    if identifier and not chosen_acc.get("heartbeat_id"):
+                        chosen_acc["heartbeat_id"] = identifier.strip()
+                    if user_id and not chosen_acc.get("user_id"):
+                        chosen_acc["user_id"] = user_id.strip()
+                    if identifier and (not chosen_acc.get("name") or str(chosen_acc.get("name")).startswith("Clone ")):
+                        chosen_acc["name"] = identifier.strip()
+                    self._register_aliases_locked(chosen_acc)
+                    auto_bound_info = (chosen_pkg, chosen_acc.get("heartbeat_id", ""), chosen_acc.get("user_id", ""))
+
             if not target_pkg:
-                return False, f"unknown id='{identifier}' uid='{user_id}' pkg='{pkg_hint}'"
+                return False, False, f"unknown id='{identifier}' uid='{user_id}' pkg='{pkg_hint}'"
 
             st = self.status[target_pkg]
-            first_ping = st["last_heartbeat"] is None
-            st["last_heartbeat"] = time.time()
+            # Bo qua file heartbeat cu truoc lan launch gan nhat
+            if ping_ts is not None and st["last_launch"] > 0 and ping_ts < (st["last_launch"] - 2.0):
+                return False, False, f"stale file hb ({target_pkg})"
+
+            prev_hb = st["last_heartbeat"]
+            first_ping = prev_hb is None
+            if prev_hb is None or ts > prev_hb:
+                st["last_heartbeat"] = min(ts, now)
             st["extra"] = extra
-            return True, f"{target_pkg}{'*' if first_ping else ''}"
+            st["source"] = source
+            acc_name = self.accounts_by_pkg[target_pkg].get("name", target_pkg)
+            detail = f"{acc_name} ({target_pkg}) via {source}"
+
+        if auto_bound_info:
+            b_pkg, b_name, b_uid = auto_bound_info
+            log(f"[AUTO-BIND] Gan tu dong {b_pkg} <-> Name={b_name or '?'}, UserId={b_uid or '?'}")
+            self._persist_bound_identity(b_pkg, b_name, b_uid)
+
+        return True, first_ping, detail
 
     def snapshot(self) -> list[dict]:
         with self.lock:
@@ -521,10 +627,10 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
                 uid = (qs.get("uid") or [""])[0]
                 pkg = (qs.get("pkg") or [""])[0]
                 extra = (qs.get("info") or [""])[0]
-                ok, detail = wd_state.record_ping(ident, uid, pkg, extra)
+                ok, first_ping, detail = wd_state.record_ping(ident, uid, pkg, extra, source="http")
                 if ok:
-                    if verbose_ping:
-                        log(f"[PING] {detail} (id={ident or uid or pkg})")
+                    if first_ping or verbose_ping:
+                        log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'})")
                     self._send_json(200, {"ok": True, "matched": detail})
                 else:
                     log(f"[PING-UNKNOWN] {detail}")
@@ -554,10 +660,10 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
             uid = str(data.get("uid") or "")
             pkg = str(data.get("pkg") or "")
             extra = str(data.get("info") or "")
-            ok, detail = wd_state.record_ping(ident, uid, pkg, extra)
+            ok, first_ping, detail = wd_state.record_ping(ident, uid, pkg, extra, source="http")
             if ok:
-                if verbose_ping:
-                    log(f"[PING] {detail} (id={ident or uid or pkg})")
+                if first_ping or verbose_ping:
+                    log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'})")
                 self._send_json(200, {"ok": True, "matched": detail})
             else:
                 log(f"[PING-UNKNOWN] {detail}")
@@ -569,7 +675,85 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
     return HeartbeatHandler
 
 
-def perform_rejoin(acc: dict, defaults: dict, wd_state: WatchdogState, reason: str, stop_wait_sec: float) -> None:
+def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeout: float, verbose_ping: bool) -> None:
+    """Read rj_hb_*.json files written by heartbeat.lua across executor workspace directories."""
+    patterns = [
+        "/sdcard/Download/roblox-rejoin/rj_hb_*.json",
+        "/sdcard/*/Workspace/rj_hb_*.json",
+        "/sdcard/*/workspace/rj_hb_*.json",
+        "/sdcard/*/*/Workspace/rj_hb_*.json",
+        "/sdcard/*/*/workspace/rj_hb_*.json",
+        "/sdcard/Android/data/*/files/*/rj_hb_*.json",
+        "/sdcard/Android/data/*/files/*/*/rj_hb_*.json",
+    ]
+    for acc in accounts:
+        p = acc["package"]
+        patterns.append(f"/data/data/{p}/files/*/rj_hb_*.json")
+        patterns.append(f"/data/data/{p}/files/*/*/rj_hb_*.json")
+
+    glob_list = " ".join(patterns)
+    cmd = (
+        f'for f in {glob_list}; do '
+        'if [ -f "$f" ]; then '
+        'mt=$(stat -c "%Y" "$f" 2>/dev/null || echo 0); '
+        'printf "===HB:%s|%s===\n" "$mt" "$f"; '
+        'cat "$f" 2>/dev/null; echo ""; '
+        'fi; done'
+    )
+    res = run_root(cmd, timeout=10)
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+
+    now = time.time()
+    for chunk in res.stdout.split("===HB:"):
+        if "===" not in chunk:
+            continue
+        header, body = chunk.split("===\n", 1) if "===\n" in chunk else chunk.split("===", 1)
+        if "|" not in header:
+            continue
+        mt_str, fpath = header.split("|", 1)
+        try:
+            mtime = float(mt_str.strip())
+        except ValueError:
+            continue
+        if mtime <= 0 or (now - mtime) > (hb_timeout + 15):
+            continue
+
+        body = body.strip()
+        ident = ""
+        uid = ""
+        try:
+            data = json.loads(body)
+            ident = str(data.get("id") or data.get("user") or "").strip()
+            uid = str(data.get("uid") or "").strip()
+        except Exception:
+            m_uid = re.search(r"rj_hb_(\d+)\.json$", fpath.strip())
+            if m_uid:
+                uid = m_uid.group(1)
+
+        pkg_hint = ""
+        m_pkg = re.search(r"/(?:data/data|Android/data)/([^/]+)/", fpath)
+        if m_pkg:
+            pkg_hint = m_pkg.group(1)
+
+        if not ident and not uid and not pkg_hint:
+            continue
+
+        ok, first_ping, detail = wd_state.record_ping(
+            ident, uid, pkg_hint, source="file", ping_ts=mtime
+        )
+        if ok and (first_ping or verbose_ping):
+            log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'})")
+
+
+def perform_rejoin(
+    acc: dict,
+    defaults: dict,
+    wd_state: WatchdogState,
+    reason: str,
+    stop_wait_sec: float,
+    open_app_wait_sec: float = 10.0,
+) -> None:
     pkg = acc["package"]
     name = acc.get("name", pkg)
     join_url = build_join_url(acc, defaults)
@@ -578,6 +762,16 @@ def perform_rejoin(acc: dict, defaults: dict, wd_state: WatchdogState, reason: s
     log(f"[REJOIN] {name} ({pkg}) | Ly do: {reason}")
     force_stop_package(pkg)
     time.sleep(stop_wait_sec)
+
+    ok_open, out_open = open_app_only(pkg)
+    if ok_open:
+        log(f"[OPEN-APP] {name} ({pkg}) | Cho {open_app_wait_sec:.0f}s de app on dinh roi vao game...")
+    else:
+        log(f"[OPEN-APP-WARN] {name} ({pkg}): {out_open}")
+
+    if open_app_wait_sec > 0:
+        time.sleep(open_app_wait_sec)
+
     ok, out = launch_package(pkg, join_url, activity)
 
     with wd_state.lock:
@@ -612,6 +806,7 @@ def init_config_from_device(config_path: str) -> int:
         "heartbeat_timeout_sec": 75,
         "grace_period_sec": 90,
         "launch_stagger_sec": 15,
+        "open_app_wait_sec": 10,
         "stop_wait_sec": 1.5,
         "status_print_sec": 20,
         "log_file": "rejoin.log",
@@ -828,6 +1023,7 @@ def ensure_default_config(config_path: str) -> dict:
         "heartbeat_timeout_sec": 75,
         "grace_period_sec": 90,
         "launch_stagger_sec": 15,
+        "open_app_wait_sec": 10,
         "stop_wait_sec": 1.5,
         "status_print_sec": 20,
         "log_file": "rejoin.log",
@@ -938,13 +1134,14 @@ def run_watchdog(config_path: str) -> int:
     hb_timeout = float(cfg.get("heartbeat_timeout_sec", 75))
     grace_period = float(cfg.get("grace_period_sec", 90))
     launch_stagger = float(cfg.get("launch_stagger_sec", 15))
+    open_app_wait = float(cfg.get("open_app_wait_sec", 10))
     stop_wait = float(cfg.get("stop_wait_sec", 1.5))
     status_interval = float(cfg.get("status_print_sec", 20))
     auto_join_on_start = bool(cfg.get("auto_join_on_start", True))
     force_rejoin_on_start = bool(cfg.get("force_rejoin_on_start", False))
     verbose_ping = bool(cfg.get("verbose_ping", False))
 
-    wd_state = WatchdogState(accounts)
+    wd_state = WatchdogState(accounts, config_path=config_path)
 
     try:
         server = ReusableHTTPServer(("127.0.0.1", port), make_handler(wd_state, verbose_ping))
@@ -966,7 +1163,7 @@ def run_watchdog(config_path: str) -> int:
             try:
                 running = is_package_running(pkg)
                 if force_rejoin_on_start or not running:
-                    perform_rejoin(acc, defaults, wd_state, "khoi dong ban dau", stop_wait)
+                    perform_rejoin(acc, defaults, wd_state, "khoi dong ban dau", stop_wait, open_app_wait)
                     if idx < len(accounts) - 1:
                         time.sleep(launch_stagger)
                 else:
@@ -989,6 +1186,11 @@ def run_watchdog(config_path: str) -> int:
         while True:
             time.sleep(check_interval)
             now = time.time()
+
+            try:
+                poll_file_heartbeats(wd_state, accounts, hb_timeout, verbose_ping)
+            except Exception as exc:
+                log(f"[FILE-HB-ERR] {exc}")
 
             for acc in accounts:
                 pkg = acc["package"]
@@ -1015,7 +1217,7 @@ def run_watchdog(config_path: str) -> int:
                         since_any = time.time() - last_any_launch
                         if since_any < launch_stagger:
                             time.sleep(launch_stagger - since_any)
-                        perform_rejoin(acc, defaults, wd_state, reason, stop_wait)
+                        perform_rejoin(acc, defaults, wd_state, reason, stop_wait, open_app_wait)
                         last_any_launch = time.time()
                 except Exception as exc:
                     log(f"[LOOP-ERR] {pkg}: {exc}")
@@ -1123,10 +1325,11 @@ def menu_manage_clones(config_path: str) -> None:
                 print(f"  {i}. [{st}] {acc.get('name', '?')} | {acc['package']} | uid:{acc.get('user_id') or '?'}")
         print(
             f"\nThong so hien tai: timeout={cfg.get('heartbeat_timeout_sec', 75)}s | "
-            f"grace={cfg.get('grace_period_sec', 90)}s | stagger={cfg.get('launch_stagger_sec', 15)}s"
+            f"grace={cfg.get('grace_period_sec', 90)}s | stagger={cfg.get('launch_stagger_sec', 15)}s | "
+            f"open_wait={cfg.get('open_app_wait_sec', 10)}s"
         )
         print("  - Nhap so (1..N) de BAT/TAT clone tuong ung")
-        print("  - Nhap 't' de chinh thoi gian timeout / cho load / gian cach")
+        print("  - Nhap 't' de chinh thoi gian timeout / cho load / cho mo app / gian cach")
         print("  - Nhap '0' de quay lai")
         cmd = input("Chon: ").strip().lower()
         if cmd == "0" or not cmd:
@@ -1135,6 +1338,7 @@ def menu_manage_clones(config_path: str) -> None:
             for key, prompt in (
                 ("heartbeat_timeout_sec", "Timeout mat tin hieu script (giay, goi y 75): "),
                 ("grace_period_sec", "Thoi gian cho load game sau khi mo (giay, goi y 90): "),
+                ("open_app_wait_sec", "Thoi gian cho sau khi mo Roblox truoc khi vao game (giay, mac dinh 10): "),
                 ("launch_stagger_sec", "Gian cach mo giua cac clone (giay, goi y 15): "),
             ):
                 val = input(f"{prompt}[hien tai {cfg.get(key)}] ").strip()
