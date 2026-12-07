@@ -23,6 +23,16 @@ from urllib.parse import parse_qs, urlparse
 
 
 _LOG_FILE_PATH = ""
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def resolve_tool_path(path_value: str, base_dir: str = "") -> str:
+    root = base_dir or BASE_DIR
+    if not path_value:
+        return ""
+    if os.path.isabs(path_value):
+        return path_value
+    return os.path.join(root, path_value)
 
 
 def now_str() -> str:
@@ -901,7 +911,8 @@ def run_watchdog(config_path: str) -> int:
     acquire_wake_lock()
     cfg = load_config(config_path)
     global _LOG_FILE_PATH
-    _LOG_FILE_PATH = str(cfg.get("log_file") or "").strip()
+    raw_log = str(cfg.get("log_file") or "").strip()
+    _LOG_FILE_PATH = resolve_tool_path(raw_log, os.path.dirname(os.path.abspath(config_path))) if raw_log else ""
 
     defaults = cfg.get("defaults", {})
     if bool(cfg.get("login_with_cookie_on_start", False)):
@@ -1090,6 +1101,10 @@ def menu_cookie_login(config_path: str) -> None:
             print(f"[FAIL] {acc['package']}: {detail}")
     elif ch == "2":
         fpath = input("Nhap duong dan file cookie (mac dinh cookies.txt): ").strip() or "cookies.txt"
+        if not os.path.exists(fpath):
+            alt_path = resolve_tool_path(fpath, os.path.dirname(os.path.abspath(config_path)))
+            if os.path.exists(alt_path):
+                fpath = alt_path
         login_with_cookies(config_path, fpath)
     elif ch == "3":
         login_with_cookies(config_path, "")
@@ -1138,7 +1153,8 @@ def menu_manage_clones(config_path: str) -> None:
 
 def menu_view_log(config_path: str) -> None:
     cfg = ensure_default_config(config_path)
-    log_path = str(cfg.get("log_file") or "rejoin.log").strip()
+    raw_log = str(cfg.get("log_file") or "rejoin.log").strip()
+    log_path = resolve_tool_path(raw_log, os.path.dirname(os.path.abspath(config_path)))
     if not os.path.exists(log_path):
         print(f"Chua co file log: {log_path}")
         return
@@ -1213,7 +1229,7 @@ def interactive_menu(config_path: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Roblox Multi-Clone Auto-Join & Rejoin Tool (Rooted Android 10)")
-    parser.add_argument("-c", "--config", default="config.json", help="Path to config.json")
+    parser.add_argument("-c", "--config", default=os.path.join(BASE_DIR, "config.json"), help="Path to config.json")
     parser.add_argument("--run", action="store_true", help="Run watchdog directly (non-interactive)")
     parser.add_argument("--scan", nargs="?", const="", default=None, help="Scan installed 3rd-party packages (optional filter)")
     parser.add_argument("--init", action="store_true", help="Auto-detect Roblox clones & logged-in accounts into config.json")
