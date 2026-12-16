@@ -1,22 +1,24 @@
 -- C:\Users\MSI\.gemini\antigravity\scratch\roblox-android-rejoin\heartbeat.lua
--- Tuy chon (khong bat buoc): Dan vao thu muc autoexec cua executor (Delta/Codex/ArceusX/Fluxus...)
--- Gui tin hieu heartbeat + PlaceId/UniverseId + bao loi Disconnect (277/267/278...) ngay lap tuc ve Termux
--- Ho tro dong thoi 2 kenh: HTTP (127.0.0.1:8765) va File (writefile)
+-- Autoexecute script cho Delta / Executor Android
+-- Ho tro: HTTP (127.0.0.1:8765) + File (writefile) + bao trang thai Teleport (khong bi rejoin nham khi vao tran)
 
 local PORT = 8765
 local INTERVAL = 10 -- gui tin hieu moi 10 giay
-
-if getgenv and getgenv().__RJ_HB_RUNNING then
-    return
-end
-if getgenv then
-    getgenv().__RJ_HB_RUNNING = true
-end
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
+
+-- Chi chan chay trung trong CUNG 1 server (JobId); khi tele sang server/tran moi se tu khoi dong lai
+local currentJob = tostring(game.JobId or "") .. "_" .. tostring(game.PlaceId or "")
+if getgenv then
+    if getgenv().__RJ_HB_JOB == currentJob and getgenv().__RJ_HB_RUNNING then
+        return
+    end
+    getgenv().__RJ_HB_JOB = currentJob
+    getgenv().__RJ_HB_RUNNING = true
+end
 
 local function getRequestFn()
     return request
@@ -54,6 +56,7 @@ local function buildQuery(name, userId, status, errMsg)
         "uid=" .. HttpService:UrlEncode(tostring(userId)),
         "pid=" .. HttpService:UrlEncode(tostring(game.PlaceId)),
         "gid=" .. HttpService:UrlEncode(tostring(game.GameId)),
+        "job=" .. HttpService:UrlEncode(tostring(game.JobId)),
         "status=" .. HttpService:UrlEncode(tostring(status or "ok")),
     }
     if errMsg and errMsg ~= "" then
@@ -93,6 +96,33 @@ local function sendFile(name, userId, status, errMsg)
     return ok, ok and filename or "write_err"
 end
 
+local function isFatalDisconnectMsg(msg)
+    local lower = string.lower(tostring(msg or ""))
+    if lower == "" then
+        return false
+    end
+    -- Bo qua cac thong bao teleport tam thoi / cho chuyen server
+    if string.find(lower, "teleport", 1, true) and not string.find(lower, "failed", 1, true) then
+        return false
+    end
+    return string.find(lower, "277", 1, true)
+        or string.find(lower, "267", 1, true)
+        or string.find(lower, "278", 1, true)
+        or string.find(lower, "279", 1, true)
+        or string.find(lower, "268", 1, true)
+        or string.find(lower, "272", 1, true)
+        or string.find(lower, "273", 1, true)
+        or string.find(lower, "274", 1, true)
+        or string.find(lower, "529", 1, true)
+        or string.find(lower, "lost connection", 1, true)
+        or string.find(lower, "disconnected", 1, true)
+        or string.find(lower, "kicked", 1, true)
+        or string.find(lower, "idled", 1, true)
+        or string.find(lower, "same account", 1, true)
+        or string.find(lower, "shut down", 1, true)
+        or string.find(lower, "server has closed", 1, true)
+end
+
 task.spawn(function()
     local player = Players.LocalPlayer
     while not player do
@@ -100,11 +130,18 @@ task.spawn(function()
         player = Players.LocalPlayer
     end
 
+    local teleporting = false
     local disconnected = false
     local disconnectReason = ""
 
+    local function reportTeleport(stateName)
+        teleporting = true
+        sendFile(player.Name, player.UserId, "teleporting", tostring(stateName or "Started"))
+        sendHttp("teleport", player.Name, player.UserId, "teleporting", tostring(stateName or "Started"))
+    end
+
     local function reportDisconnect(reason)
-        if disconnected then
+        if disconnected or teleporting then
             return
         end
         disconnected = true
@@ -113,11 +150,29 @@ task.spawn(function()
         sendHttp("disconnect", player.Name, player.UserId, "disconnected", disconnectReason)
     end
 
-    -- Phat hien nhanh hop thoai loi Roblox (Error 277, 267, 278, 279, Kicked...)
+    -- Bat su kien Teleport sang tran / server khac de bao tool TAM DUNG canh trong luc tele
+    pcall(function()
+        player.OnTeleport:Connect(function(state)
+            if state == Enum.TeleportState.Started
+                or state == Enum.TeleportState.InProgress
+                or state == Enum.TeleportState.WaitingForServer
+                or state == Enum.TeleportState.RequestedFromServer then
+                reportTeleport(state.Name)
+            elseif state == Enum.TeleportState.Failed then
+                teleporting = false
+            end
+        end)
+    end)
+
+    -- Phat hien hop thoai loi Roblox that su (cho 6 giay xac nhan tranh nham luc tele)
     pcall(function()
         GuiService.ErrorMessageChanged:Connect(function(msg)
-            if msg and msg ~= "" then
-                reportDisconnect(msg)
+            if isFatalDisconnectMsg(msg) and not teleporting then
+                task.delay(6, function()
+                    if not teleporting and not disconnected then
+                        reportDisconnect(msg)
+                    end
+                end)
             end
         end)
     end)
@@ -129,14 +184,21 @@ task.spawn(function()
             if overlay then
                 local function checkChild(child)
                     if child and child.Name == "ErrorPrompt" then
-                        local msgText = "ErrorPrompt"
-                        pcall(function()
-                            local errLabel = child:FindFirstChild("ErrorMessage", true)
-                            if errLabel and errLabel.Text and errLabel.Text ~= "" then
-                                msgText = errLabel.Text
+                        task.delay(6, function()
+                            if teleporting or disconnected or not child.Parent then
+                                return
+                            end
+                            local msgText = ""
+                            pcall(function()
+                                local errLabel = child:FindFirstChild("ErrorMessage", true)
+                                if errLabel and errLabel.Text then
+                                    msgText = errLabel.Text
+                                end
+                            end)
+                            if msgText == "" or isFatalDisconnectMsg(msgText) then
+                                reportDisconnect(msgText ~= "" and msgText or "ErrorPrompt")
                             end
                         end)
-                        reportDisconnect(msgText)
                     end
                 end
                 for _, c in ipairs(overlay:GetChildren()) do
@@ -149,10 +211,25 @@ task.spawn(function()
 
     local first = true
     while true do
-        local st = disconnected and "disconnected" or "ok"
-        local ep = disconnected and "disconnect" or "ping"
-        local okFile, infoFile = sendFile(player.Name, player.UserId, st, disconnectReason)
-        local okHttp, infoHttp = sendHttp(ep, player.Name, player.UserId, st, disconnectReason)
+        if getgenv and getgenv().__RJ_HB_JOB ~= currentJob then
+            break
+        end
+
+        local st = "ok"
+        local ep = "ping"
+        local info = ""
+        if disconnected then
+            st = "disconnected"
+            ep = "disconnect"
+            info = disconnectReason
+        elseif teleporting then
+            st = "teleporting"
+            ep = "teleport"
+            info = "in_progress"
+        end
+
+        local okFile, infoFile = sendFile(player.Name, player.UserId, st, info)
+        local okHttp, infoHttp = sendHttp(ep, player.Name, player.UserId, st, info)
 
         if first then
             first = false

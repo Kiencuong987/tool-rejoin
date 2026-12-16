@@ -42,14 +42,18 @@ PRESENCE_LABELS = {
 }
 
 FATAL_LOG_PATTERNS = (
-    ("Error 277", re.compile(r"(?:error\s*code[:=\s]*277|lost connection to the game server|connection lost)", re.I)),
+    ("Error 277", re.compile(r"(?:error\s*code[:=\s]*277|lost connection to the game server)", re.I)),
     ("Error 267", re.compile(r"(?:error\s*code[:=\s]*267|you were kicked from this experience)", re.I)),
     ("Error 278", re.compile(r"(?:error\s*code[:=\s]*278|idled for 20 minutes)", re.I)),
     ("Error 279", re.compile(r"(?:error\s*code[:=\s]*279|failed to connect to the game)", re.I)),
     ("Error 268", re.compile(r"(?:error\s*code[:=\s]*268|kicked due to unexpected client behavior)", re.I)),
     ("Error 273", re.compile(r"(?:error\s*code[:=\s]*273|same account launched experience from different device)", re.I)),
     ("Error 272", re.compile(r"(?:error\s*code[:=\s]*272|disconnected due to security)", re.I)),
-    ("Disconnect", re.compile(r"(?:Sending disconnect with reason|Disconnected from game|Unable to join game)", re.I)),
+)
+
+TELEPORT_LOG_PATTERN = re.compile(
+    r"(?:TeleportService|TeleportClient|TeleportStarted|RequestServerTeleport|TeleportToPlaceInstance|StartTeleport|doTeleport|TeleportImpl)",
+    re.I,
 )
 
 RECONNECT_LOG_PATTERN = re.compile(
@@ -64,9 +68,11 @@ def default_config_dict(place_id: str = DEFAULT_PLACE_ID) -> dict:
         "detection_mode": "auto",
         "check_interval_sec": 10,
         "presence_check_sec": 25,
-        "presence_offline_strikes": 3,
-        "heartbeat_timeout_sec": 75,
-        "grace_period_sec": 95,
+        "presence_offline_strikes": 4,
+        "heartbeat_timeout_sec": 120,
+        "grace_period_sec": 100,
+        "teleport_grace_sec": 150,
+        "strict_place_check": False,
         "launch_stagger_sec": 15,
         "open_app_wait_sec": 10,
         "stop_wait_sec": 2.0,
@@ -1139,11 +1145,11 @@ def launch_package(pkg: str, join_url: str, activity: str = "", fallback_url: st
     return False, last_err
 
 
-def check_roblox_log_disconnect(pkg: str, last_launch: float) -> str:
-    """Scan newest Roblox Android client log for fatal disconnect errors after last_launch."""
+def check_roblox_log_state(pkg: str, last_launch: float) -> tuple[str, str, float]:
+    """Inspect newest Roblox Android log tail. Returns (state, detail, file_mtime) where state is '', 'teleporting', or 'error'."""
     has_root, _ = detect_root_mode()
     if not has_root or last_launch <= 0:
-        return ""
+        return "", "", 0.0
     q_pkg = shlex.quote(pkg)
     cmd = (
         f'PKG={q_pkg}; '
@@ -1151,50 +1157,67 @@ def check_roblox_log_disconnect(pkg: str, last_launch: float) -> str:
         '"/sdcard/Android/data/$PKG/files/appData/logs/"*.log 2>/dev/null | head -n 1); '
         'if [ -n "$LATEST" ] && [ -f "$LATEST" ]; then '
         'MT=$(stat -c "%Y" "$LATEST" 2>/dev/null || echo 0); '
-        'echo "===MT:$MT==="; tail -n 60 "$LATEST" 2>/dev/null; fi'
+        'echo "===MT:$MT==="; tail -n 80 "$LATEST" 2>/dev/null; fi'
     )
     res = run_root(cmd, timeout=8)
     stdout_clean = res.stdout.replace("\r", "")
     if res.returncode != 0 or "===MT:" not in stdout_clean:
-        return ""
+        return "", "", 0.0
 
     header, _, tail_text = stdout_clean.partition("===\n")
     mt_str = header.replace("===MT:", "").replace("===", "").strip()
     try:
         mtime = float(mt_str)
     except ValueError:
-        return ""
+        return "", "", 0.0
 
     # Ignore log files older than current launch session
-    if mtime < (last_launch + 12.0):
-        return ""
+    if mtime < (last_launch + 15.0):
+        return "", "", mtime
 
     last_err_idx = -1
     last_err_label = ""
     last_reconn_idx = -1
+    last_tele_idx = -1
 
     lines = tail_text.splitlines()
     for idx, line in enumerate(lines):
         if RECONNECT_LOG_PATTERN.search(line):
             last_reconn_idx = idx
+        if TELEPORT_LOG_PATTERN.search(line):
+            last_tele_idx = idx
         for label, rx in FATAL_LOG_PATTERNS:
             if rx.search(line):
                 last_err_idx = idx
                 last_err_label = label
                 break
 
-    if last_err_idx >= 0 and last_err_idx > last_reconn_idx:
-        return last_err_label
-    return ""
+    # If a server teleport happened at/after the last reconnect or error, mark teleporting (never false disconnect!)
+    if last_tele_idx >= 0 and last_tele_idx >= last_err_idx and last_tele_idx >= last_reconn_idx:
+        if (time.time() - mtime) <= 90.0:
+            return "teleporting", "log_teleport", mtime
+
+    if last_err_idx >= 0 and last_err_idx > last_reconn_idx and last_err_idx > last_tele_idx:
+        return "error", last_err_label, mtime
+    return "", "", mtime
 
 
 class WatchdogState:
-    def __init__(self, accounts: list[dict], defaults: dict, config_path: str = ""):
+    def __init__(
+        self,
+        accounts: list[dict],
+        defaults: dict,
+        config_path: str = "",
+        teleport_grace_sec: float = 150.0,
+        strict_place_check: bool = False,
+    ):
         self.lock = threading.Lock()
         self.accounts = accounts
         self.defaults = defaults
         self.accounts_by_pkg: dict[str, dict] = {a["package"]: a for a in accounts}
         self.config_path = config_path
+        self.teleport_grace_sec = max(30.0, float(teleport_grace_sec))
+        self.strict_place_check = bool(strict_place_check)
         self.status: dict[str, dict] = {}
         self.alias_map: dict[str, str] = {}
         self.runtime_cookies: dict[str, str] = {}
@@ -1209,7 +1232,10 @@ class WatchdogState:
                 "ever_received_hb": False,
                 "hb_place_id": "",
                 "hb_universe_id": "",
-                "hb_wrong_place_since": 0.0,
+                "hb_job_id": "",
+                "teleport_at": 0.0,
+                "teleporting_until": 0.0,
+                "teleport_from_job": "",
                 "disconnect_signal": "",
                 "disconnect_at": 0.0,
                 "log_disconnect_label": "",
@@ -1294,6 +1320,30 @@ class WatchdogState:
                 return chosen_pkg, (chosen_pkg, chosen_acc.get("heartbeat_id", ""), chosen_acc.get("user_id", ""))
         return None, None
 
+    def mark_teleporting(self, pkg: str, event_ts: float | None = None, reason: str = "") -> bool:
+        """Grant teleport protection window based on event_ts so server transfers never trigger false rejoin."""
+        now = time.time()
+        ts = min(event_ts, now) if event_ts is not None else now
+        with self.lock:
+            st = self.status.get(pkg)
+            if not st:
+                return False
+            new_until = ts + self.teleport_grace_sec
+            if new_until <= now:
+                return False
+            was_tele = now < st["teleporting_until"]
+            if new_until > st["teleporting_until"]:
+                st["teleporting_until"] = new_until
+                st["teleport_at"] = max(st["teleport_at"], ts)
+                if st["hb_job_id"]:
+                    st["teleport_from_job"] = st["hb_job_id"]
+            st["offline_strikes"] = 0
+            st["log_disconnect_since"] = 0.0
+            st["log_disconnect_label"] = ""
+            if reason:
+                st["extra"] = reason
+            return not was_tele
+
     def record_ping(
         self,
         identifier: str,
@@ -1304,11 +1354,12 @@ class WatchdogState:
         ping_ts: float | None = None,
         place_id: str = "",
         universe_id: str = "",
+        job_id: str = "",
         status_flag: str = "ok",
     ) -> tuple[bool, bool, str]:
-        """Record heartbeat or disconnect event from heartbeat.lua."""
+        """Record heartbeat, teleport, or disconnect event from heartbeat.lua."""
         now = time.time()
-        ts = ping_ts if ping_ts is not None else now
+        ts = min(ping_ts, now) if ping_ts is not None else now
         auto_bound_info = None
 
         with self.lock:
@@ -1322,39 +1373,56 @@ class WatchdogState:
 
             st["ever_received_hb"] = True
             st["source"] = source
+            clean_job = str(job_id or "").strip()
             if place_id and place_id.isdigit():
                 st["hb_place_id"] = place_id
             if universe_id and universe_id.isdigit():
                 st["hb_universe_id"] = universe_id
 
-            if status_flag == "disconnected":
+            acc_name = self.accounts_by_pkg[target_pkg].get("name", target_pkg)
+
+            if status_flag == "teleporting":
+                new_until = ts + self.teleport_grace_sec
+                was_tele = now < st["teleporting_until"]
+                if new_until > st["teleporting_until"]:
+                    st["teleporting_until"] = new_until
+                    st["teleport_at"] = max(st["teleport_at"], ts)
+                    if clean_job:
+                        st["teleport_from_job"] = clean_job
+                st["offline_strikes"] = 0
+                st["disconnect_signal"] = ""
+                st["disconnect_at"] = 0.0
+                st["log_disconnect_since"] = 0.0
+                st["log_disconnect_label"] = ""
+                st["last_heartbeat"] = max(st["last_heartbeat"] or 0.0, ts)
+                detail = f"{acc_name} ({target_pkg}) TELEPORTING ({extra or 'server transfer'})"
+                first_ping = not was_tele
+            elif status_flag == "disconnected":
+                # Ignore stale disconnect signals if currently teleporting
+                if now < st["teleporting_until"] and ts <= (st["teleport_at"] + 15.0):
+                    return True, False, f"{acc_name} ({target_pkg}) ignored disconnect during teleport"
                 st["disconnect_signal"] = extra or "ErrorPrompt"
                 st["disconnect_at"] = now
-                acc_name = self.accounts_by_pkg[target_pkg].get("name", target_pkg)
                 detail = f"{acc_name} ({target_pkg}) DISCONNECT: {st['disconnect_signal']}"
                 first_ping = True
             else:
                 prev_hb = st["last_heartbeat"]
-                first_ping = prev_hb is None
+                prev_job = st["hb_job_id"]
+                if clean_job:
+                    st["hb_job_id"] = clean_job
+                first_ping = prev_hb is None or (bool(clean_job) and bool(prev_job) and clean_job != prev_job)
                 if prev_hb is None or ts > prev_hb:
-                    st["last_heartbeat"] = min(ts, now)
+                    st["last_heartbeat"] = ts
                 st["extra"] = extra
-                # Check if script reports being in wrong place/universe
-                target_pid = st["target_place_id"]
-                target_uid = st["target_universe_id"]
-                in_target = True
-                if st["hb_place_id"] and target_pid:
-                    if st["hb_place_id"] != target_pid:
-                        if target_uid and st["hb_universe_id"] == target_uid:
-                            in_target = True
-                        elif target_uid and st["hb_universe_id"] and st["hb_universe_id"] != target_uid:
-                            in_target = False
-                if in_target:
-                    st["hb_wrong_place_since"] = 0.0
-                elif st["hb_wrong_place_since"] == 0.0:
-                    st["hb_wrong_place_since"] = now
-
-                acc_name = self.accounts_by_pkg[target_pkg].get("name", target_pkg)
+                st["offline_strikes"] = 0
+                st["disconnect_signal"] = ""
+                st["disconnect_at"] = 0.0
+                # Clear teleport protection once fresh ping arrives from the new server
+                if st["teleporting_until"] > 0.0:
+                    switched_server = bool(clean_job) and clean_job != st["teleport_from_job"]
+                    if switched_server or ts > (st["teleport_at"] + 12.0):
+                        st["teleporting_until"] = 0.0
+                        st["teleport_from_job"] = ""
                 detail = f"{acc_name} ({target_pkg}) via {source}"
 
         if auto_bound_info:
@@ -1384,23 +1452,27 @@ class WatchdogState:
             st["presence_updated_at"] = now
 
             if p_type == 2:
-                # Player is InGame. Verify target game ONLY if Roblox API returned place/universe metadata.
+                # Account is IN-GAME (including any match/raid/sub-place server after teleport).
+                if not self.strict_place_check:
+                    st["offline_strikes"] = 0
+                    return
                 target_pid = st["target_place_id"]
                 target_uid = st["target_universe_id"]
                 has_meta = any(x.isdigit() for x in (p_place, p_root, p_univ))
-                if not has_meta:
+                if not has_meta or not target_uid:
                     st["offline_strikes"] = 0
                 else:
                     matched = (
                         (target_pid and (p_place == target_pid or p_root == target_pid))
                         or (target_uid and p_univ == target_uid)
                     )
-                    if matched:
-                        st["offline_strikes"] = 0
-                    else:
-                        st["offline_strikes"] += 1
+                    st["offline_strikes"] = 0 if matched else (st["offline_strikes"] + 1)
             else:
-                st["offline_strikes"] += 1
+                # During an active teleport, Presence temporarily drops to Online(1)/Offline(0): never count strike!
+                if now < st["teleporting_until"]:
+                    st["offline_strikes"] = 0
+                else:
+                    st["offline_strikes"] += 1
 
     def mark_launched(self, pkg: str, reason: str) -> None:
         now = time.time()
@@ -1408,11 +1480,14 @@ class WatchdogState:
             st = self.status[pkg]
             st["last_launch"] = now
             st["last_heartbeat"] = None
+            st["hb_job_id"] = ""
+            st["teleport_at"] = 0.0
+            st["teleporting_until"] = 0.0
+            st["teleport_from_job"] = ""
             st["disconnect_signal"] = ""
             st["disconnect_at"] = 0.0
             st["log_disconnect_label"] = ""
             st["log_disconnect_since"] = 0.0
-            st["hb_wrong_place_since"] = 0.0
             st["offline_strikes"] = 0
             st["rejoin_count"] += 1
             st["recent_rejoins"] = [t for t in st["recent_rejoins"] if now - t < 600] + [now]
@@ -1427,12 +1502,15 @@ class WatchdogState:
                 st = self.status[pkg]
                 hb = st["last_heartbeat"]
                 p_type = st["presence_type"]
+                tele_rem = max(0, int(st["teleporting_until"] - now))
                 rows.append({
                     "name": acc.get("name", pkg),
                     "package": pkg,
                     "user_id": acc.get("user_id", ""),
                     "target_place_id": st["target_place_id"],
+                    "current_place_id": st["hb_place_id"] or st["presence_place_id"] or "",
                     "presence": PRESENCE_LABELS.get(p_type, "?") if p_type is not None else "-",
+                    "teleporting_sec": tele_rem,
                     "offline_strikes": st["offline_strikes"],
                     "hb_active": st["ever_received_hb"],
                     "hb_age_sec": round(now - hb, 1) if hb is not None else None,
@@ -1457,8 +1535,14 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
             self.end_headers()
             self.wfile.write(body)
 
-        def _handle_event(self, is_disconnect: bool, ident: str, uid: str, pkg: str, pid: str, gid: str, extra: str, status_flag: str) -> None:
-            st_flag = "disconnected" if is_disconnect or status_flag == "disconnected" else "ok"
+        def _handle_event(self, endpoint: str, ident: str, uid: str, pkg: str, pid: str, gid: str, job: str, extra: str, status_flag: str) -> None:
+            if endpoint == "/teleport" or status_flag == "teleporting":
+                st_flag = "teleporting"
+            elif endpoint == "/disconnect" or status_flag == "disconnected":
+                st_flag = "disconnected"
+            else:
+                st_flag = "ok"
+
             ok, first_ping, detail = wd_state.record_ping(
                 ident,
                 uid,
@@ -1467,10 +1551,14 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
                 source="http",
                 place_id=pid,
                 universe_id=gid,
+                job_id=job,
                 status_flag=st_flag,
             )
             if ok:
-                if st_flag == "disconnected":
+                if st_flag == "teleporting":
+                    if first_ping or verbose_ping:
+                        log(f"[TELEPORT] {detail} (tam dung canh {wd_state.teleport_grace_sec:.0f}s)")
+                elif st_flag == "disconnected":
                     log(f"[DISCONNECT-SIGNAL] {detail}")
                 elif first_ping or verbose_ping:
                     log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'} place={pid or '?'})")
@@ -1481,16 +1569,17 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path in ("/ping", "/disconnect"):
+            if parsed.path in ("/ping", "/disconnect", "/teleport"):
                 qs = parse_qs(parsed.query)
                 ident = (qs.get("id") or qs.get("user") or [""])[0]
                 uid = (qs.get("uid") or [""])[0]
                 pkg = (qs.get("pkg") or [""])[0]
                 pid = (qs.get("pid") or qs.get("placeId") or [""])[0]
                 gid = (qs.get("gid") or qs.get("gameId") or [""])[0]
+                job = (qs.get("job") or qs.get("jobId") or [""])[0]
                 extra = (qs.get("info") or qs.get("msg") or [""])[0]
                 st_flag = (qs.get("status") or ["ok"])[0]
-                self._handle_event(parsed.path == "/disconnect", ident, uid, pkg, pid, gid, extra, st_flag)
+                self._handle_event(parsed.path, ident, uid, pkg, pid, gid, job, extra, st_flag)
                 return
 
             if parsed.path == "/status":
@@ -1501,7 +1590,7 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path not in ("/ping", "/disconnect"):
+            if parsed.path not in ("/ping", "/disconnect", "/teleport"):
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
 
@@ -1513,12 +1602,13 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
                 data = {}
 
             self._handle_event(
-                parsed.path == "/disconnect",
+                parsed.path,
                 str(data.get("id") or data.get("user") or ""),
                 str(data.get("uid") or ""),
                 str(data.get("pkg") or ""),
                 str(data.get("pid") or data.get("placeId") or ""),
                 str(data.get("gid") or data.get("gameId") or ""),
+                str(data.get("job") or data.get("jobId") or ""),
                 str(data.get("info") or data.get("msg") or ""),
                 str(data.get("status") or "ok"),
             )
@@ -1578,7 +1668,7 @@ def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeo
             continue
 
         body = body.strip()
-        ident = uid = pid = gid = extra = ""
+        ident = uid = pid = gid = job = extra = ""
         st_flag = "ok"
         try:
             data = json.loads(body)
@@ -1586,6 +1676,7 @@ def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeo
             uid = str(data.get("uid") or "").strip()
             pid = str(data.get("pid") or "").strip()
             gid = str(data.get("gid") or "").strip()
+            job = str(data.get("job") or "").strip()
             extra = str(data.get("info") or "").strip()
             st_flag = str(data.get("status") or "ok").strip()
         except Exception:
@@ -1610,10 +1701,14 @@ def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeo
             ping_ts=mtime,
             place_id=pid,
             universe_id=gid,
+            job_id=job,
             status_flag=st_flag,
         )
         if ok:
-            if st_flag == "disconnected":
+            if st_flag == "teleporting":
+                if first_ping or verbose_ping:
+                    log(f"[TELEPORT-FILE] {detail}")
+            elif st_flag == "disconnected":
                 log(f"[DISCONNECT-FILE] {detail}")
             elif first_ping or verbose_ping:
                 log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'})")
@@ -2071,9 +2166,11 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
         detection_mode = "auto"
     check_interval = max(3.0, float(cfg.get("check_interval_sec", 10)))
     presence_interval = max(10.0, float(cfg.get("presence_check_sec", 25)))
-    presence_strikes_limit = max(1, int(cfg.get("presence_offline_strikes", 3)))
-    hb_timeout = max(20.0, float(cfg.get("heartbeat_timeout_sec", 75)))
-    grace_period = max(30.0, float(cfg.get("grace_period_sec", 95)))
+    presence_strikes_limit = max(1, int(cfg.get("presence_offline_strikes", 4)))
+    hb_timeout = max(30.0, float(cfg.get("heartbeat_timeout_sec", 120)))
+    grace_period = max(30.0, float(cfg.get("grace_period_sec", 100)))
+    teleport_grace = max(45.0, float(cfg.get("teleport_grace_sec", 150)))
+    strict_place_check = bool(cfg.get("strict_place_check", False))
     launch_stagger = max(2.0, float(cfg.get("launch_stagger_sec", 15)))
     open_app_wait = max(0.0, float(cfg.get("open_app_wait_sec", 10)))
     stop_wait = max(0.5, float(cfg.get("stop_wait_sec", 2.0)))
@@ -2085,7 +2182,13 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
     force_rejoin_on_start = bool(cfg.get("force_rejoin_on_start", False)) or force_rejoin_once
     verbose_ping = bool(cfg.get("verbose_ping", False))
 
-    wd_state = WatchdogState(accounts, defaults, config_path=config_path)
+    wd_state = WatchdogState(
+        accounts,
+        defaults,
+        config_path=config_path,
+        teleport_grace_sec=teleport_grace,
+        strict_place_check=strict_place_check,
+    )
 
     # Resolve Universe ID for each target Place ID (crucial for lobby -> match teleports like 8304191830)
     resolved_places: dict[str, str] = {}
@@ -2183,13 +2286,13 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                         last_launch = st["last_launch"]
                         last_hb = st["last_heartbeat"]
                         ever_hb = st["ever_received_hb"]
+                        tele_until = st["teleporting_until"]
                         disc_sig = st["disconnect_signal"]
                         disc_at = st["disconnect_at"]
-                        wrong_since = st["hb_wrong_place_since"]
-                        hb_place_id = st["hb_place_id"]
                         off_strikes = st["offline_strikes"]
                         p_type = st["presence_type"]
                         p_place = st["presence_place_id"]
+                        p_updated = st["presence_updated_at"]
                         recent_cnt = len([t for t in st["recent_rejoins"] if now - t < 600])
                         log_disc_since = st["log_disconnect_since"]
                         log_disc_label = st["log_disconnect_label"]
@@ -2197,10 +2300,19 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                     # Gentle backoff if same clone failed repeatedly in 10 minutes
                     extra_backoff = 30.0 if recent_cnt >= 5 else 0.0
                     effective_grace = grace_period + extra_backoff
+                    is_teleporting = now < tele_until
+                    presence_is_ingame = (
+                        p_type == 2
+                        and p_updated > 0.0
+                        and (now - p_updated) <= max(presence_interval * 3.5, 95.0)
+                    )
 
-                    # Immediate check: dead process even before grace period expires (after 20s startup buffer)
+                    # 3a) Immediate check: dead process (always catch app crash/OOM even during teleport)
                     if has_root and (now - last_launch) >= 20.0 and not is_package_running(pkg):
                         reason = "app da tat / crash / OOM"
+                    elif is_teleporting:
+                        # Dang teleport sang tran / server khac: khong bao gio rejoin nham
+                        continue
                     elif disc_sig and disc_at > (last_launch + 10.0):
                         reason = f"phat hien loi trong game ({disc_sig})"
                     elif (now - last_launch) < effective_grace:
@@ -2212,17 +2324,21 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                         if auto_restart_sec > 0 and (now - last_launch) >= auto_restart_sec:
                             reason = f"reset dinh ky moi {auto_restart_sec / 60:.0f} phut"
 
-                        # Local Roblox log fatal error check (with 12s confirm window to avoid teleport false positive)
+                        # Local Roblox log inspection (detects both active teleports & fatal error codes 277/267/278/279)
                         if not reason and has_root:
-                            err_lbl = check_roblox_log_disconnect(pkg, last_launch)
-                            if err_lbl:
+                            log_state, log_detail, log_mtime = check_roblox_log_state(pkg, last_launch)
+                            if log_state == "teleporting":
+                                if wd_state.mark_teleporting(pkg, event_ts=log_mtime, reason="log_teleport"):
+                                    log(f"[TELEPORT-LOG] {acc.get('name', pkg)} dang chuyen server/vao tran, tam dung canh {teleport_grace:.0f}s.")
+                                continue
+                            elif log_state == "error":
                                 with wd_state.lock:
                                     if wd_state.status[pkg]["log_disconnect_since"] == 0.0:
                                         wd_state.status[pkg]["log_disconnect_since"] = now
-                                        wd_state.status[pkg]["log_disconnect_label"] = err_lbl
+                                        wd_state.status[pkg]["log_disconnect_label"] = log_detail
                                         log_disc_since = now
-                                        log_disc_label = err_lbl
-                                if (now - log_disc_since) >= 12.0:
+                                        log_disc_label = log_detail
+                                if (now - log_disc_since) >= 30.0:
                                     reason = f"log Roblox bao ngat ket noi ({log_disc_label})"
                             elif log_disc_since > 0.0:
                                 with wd_state.lock:
@@ -2236,13 +2352,12 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                             elif (now - last_hb) > hb_timeout:
                                 reason = f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
                         elif not reason and detection_mode == "auto" and ever_hb:
-                            if last_hb is None:
-                                reason = f"script chua bao lai sau {effective_grace:.0f}s"
-                            elif (now - last_hb) > hb_timeout:
-                                reason = f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
-
-                        if not reason and wrong_since > 0.0 and (now - wrong_since) >= 45.0:
-                            reason = f"script bao dang o sai game (PlaceId={hb_place_id})"
+                            # Quan trong: Neu Presence API xac nhan acc VAN DANG InGame (vd: vao tran/server khac ma Delta chua chay lai autoexec) -> KHONG REJOIN!
+                            if not presence_is_ingame:
+                                if last_hb is None:
+                                    reason = f"script chua bao lai sau {effective_grace:.0f}s"
+                                elif (now - last_hb) > hb_timeout:
+                                    reason = f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
 
                         # Presence API checks
                         if not reason and detection_mode in ("auto", "presence"):
@@ -2270,11 +2385,12 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                 rows = wd_state.snapshot()
                 parts = []
                 for r in rows:
+                    tele_tag = f",TELE:{r['teleporting_sec']}s" if r.get("teleporting_sec", 0) > 0 else ""
                     if r["hb_active"]:
                         hb_txt = f"{r['hb_age_sec']}s" if r["hb_age_sec"] is not None else "cho"
-                        parts.append(f"{r['name']}[P:{r['presence']},HB:{hb_txt},RJ:{r['rejoin_count']}]")
+                        parts.append(f"{r['name']}[P:{r['presence']},HB:{hb_txt}{tele_tag},RJ:{r['rejoin_count']}]")
                     else:
-                        parts.append(f"{r['name']}[P:{r['presence']},RJ:{r['rejoin_count']}]")
+                        parts.append(f"{r['name']}[P:{r['presence']}{tele_tag},RJ:{r['rejoin_count']}]")
                 log("[STATUS] " + " | ".join(parts))
 
     except KeyboardInterrupt:
@@ -2409,10 +2525,11 @@ def menu_advanced_settings(config_path: str) -> None:
                 print(f"[OK] Da doi che do sang: {val}")
         elif cmd == "t":
             for key, prompt in (
-                ("grace_period_sec", "Thoi gian cho load game sau khi mo (s, mac dinh 95): "),
+                ("grace_period_sec", "Thoi gian cho load game sau khi mo (s, mac dinh 100): "),
+                ("teleport_grace_sec", "Thoi gian bao ve khi dang tele vao tran (s, mac dinh 150): "),
                 ("presence_check_sec", "Chu ky kiem tra Presence API (s, mac dinh 25): "),
-                ("presence_offline_strikes", "So lan offline lien tiep moi rejoin (mac dinh 3): "),
-                ("heartbeat_timeout_sec", "Timeout heartbeat.lua (s, mac dinh 75): "),
+                ("presence_offline_strikes", "So lan offline lien tiep moi rejoin (mac dinh 4): "),
+                ("heartbeat_timeout_sec", "Timeout heartbeat.lua (s, mac dinh 120): "),
                 ("open_app_wait_sec", "Cho sau khi mo app truoc khi vao game (s, mac dinh 10): "),
                 ("launch_stagger_sec", "Gian cach mo giua cac clone (s, mac dinh 15): "),
                 ("auto_restart_min", "Tu dong reset dinh ky (phut, 0 = tat): "),
