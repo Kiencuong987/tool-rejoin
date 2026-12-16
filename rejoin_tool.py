@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -1619,27 +1620,122 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
     return HeartbeatHandler
 
 
-def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeout: float, verbose_ping: bool) -> None:
-    """Read rj_hb_*.json files written by optional heartbeat.lua across executor workspaces."""
+def _ingest_heartbeat_entry(
+    wd_state: WatchdogState,
+    fpath: str,
+    mtime: float,
+    body: str,
+    now: float,
+    hb_timeout: float,
+    verbose_ping: bool,
+) -> bool:
+    if mtime <= 0 or (now - mtime) > (hb_timeout + 30):
+        return False
+
+    body = body.strip()
+    ident = uid = pid = gid = job = extra = ""
+    st_flag = "ok"
+    try:
+        data = json.loads(body)
+        ident = str(data.get("id") or data.get("user") or "").strip()
+        uid = str(data.get("uid") or "").strip()
+        pid = str(data.get("pid") or "").strip()
+        gid = str(data.get("gid") or "").strip()
+        job = str(data.get("job") or "").strip()
+        extra = str(data.get("info") or "").strip()
+        st_flag = str(data.get("status") or "ok").strip()
+    except Exception:
+        m_uid = re.search(r"rj_hb_(\d+)\.json$", fpath.strip())
+        if m_uid:
+            uid = m_uid.group(1)
+
+    pkg_hint = ""
+    m_pkg = re.search(r"/(?:data/data|Android/data)/([^/]+)/", fpath)
+    if m_pkg:
+        pkg_hint = m_pkg.group(1)
+
+    if not ident and not uid and not pkg_hint:
+        return False
+
+    ok, first_ping, detail = wd_state.record_ping(
+        ident,
+        uid,
+        pkg_hint,
+        extra=extra,
+        source="file",
+        ping_ts=mtime,
+        place_id=pid,
+        universe_id=gid,
+        job_id=job,
+        status_flag=st_flag,
+    )
+    if ok:
+        if st_flag == "teleporting":
+            if first_ping or verbose_ping:
+                log(f"[TELEPORT-FILE] {detail}")
+        elif st_flag == "disconnected":
+            log(f"[DISCONNECT-FILE] {detail}")
+        elif first_ping or verbose_ping:
+            log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'})")
+    return ok
+
+
+def poll_file_heartbeats(
+    wd_state: WatchdogState,
+    accounts: list[dict],
+    hb_timeout: float,
+    verbose_ping: bool,
+    sdcard_root: str = "/sdcard",
+) -> None:
+    """Read rj_hb_*.json directly via Python (zero su/FUSE stall), with targeted root fallback."""
+    now = time.time()
+    seen_real: set[str] = set()
+    matched_any = False
+
+    # 1) Fast direct Python scan (no su spawn, no full-SD wildcard stall)
+    direct_globs = [
+        os.path.join(sdcard_root, "Delta", "Workspace", "rj_hb_*.json"),
+        os.path.join(sdcard_root, "Delta*", "Workspace", "rj_hb_*.json"),
+        os.path.join(sdcard_root, "Delta*", "workspace", "rj_hb_*.json"),
+        os.path.join(sdcard_root, "Download", "roblox-rejoin", "rj_hb_*.json"),
+    ]
+    for pattern in direct_globs:
+        try:
+            for fpath in glob.glob(pattern):
+                real = os.path.realpath(fpath)
+                if real in seen_real or not os.path.isfile(fpath):
+                    continue
+                seen_real.add(real)
+                try:
+                    mtime = os.path.getmtime(fpath)
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as rf:
+                        body = rf.read(4096)
+                    if _ingest_heartbeat_entry(wd_state, fpath, mtime, body, now, hb_timeout, verbose_ping):
+                        matched_any = True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    if matched_any:
+        return
+
+    # 2) Targeted root fallback only if direct Python scan found nothing (e.g. app-scoped Delta or restricted /sdcard)
     has_root, _ = detect_root_mode()
-    patterns = [
+    if not has_root:
+        return
+
+    root_patterns = [
         "/sdcard/Delta/Workspace/rj_hb_*.json",
         "/sdcard/Delta*/Workspace/rj_hb_*.json",
-        "/sdcard/Download/roblox-rejoin/rj_hb_*.json",
-        "/sdcard/*/Workspace/rj_hb_*.json",
-        "/sdcard/*/workspace/rj_hb_*.json",
-        "/sdcard/*/*/Workspace/rj_hb_*.json",
-        "/sdcard/*/*/workspace/rj_hb_*.json",
-        "/sdcard/Android/data/*/files/*/rj_hb_*.json",
-        "/sdcard/Android/data/*/files/*/*/rj_hb_*.json",
     ]
-    if has_root:
-        for acc in accounts:
-            p = acc["package"]
-            patterns.append(f"/data/data/{p}/files/*/rj_hb_*.json")
-            patterns.append(f"/data/data/{p}/files/*/*/rj_hb_*.json")
+    for acc in accounts:
+        p = acc["package"]
+        root_patterns.append(f"/sdcard/Android/data/{p}/files/gloop/external/Workspace/rj_hb_*.json")
+        root_patterns.append(f"/data/data/{p}/files/gloop/external/Workspace/rj_hb_*.json")
+        root_patterns.append(f"/data/data/{p}/files/Delta/Workspace/rj_hb_*.json")
 
-    glob_list = " ".join(patterns)
+    glob_list = " ".join(root_patterns)
     cmd = (
         f'for f in {glob_list}; do '
         'if [ -f "$f" ]; then '
@@ -1648,11 +1744,10 @@ def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeo
         'cat "$f" 2>/dev/null; echo ""; '
         'fi; done'
     )
-    res = run_android_shell(cmd, timeout=10, prefer_root=True)
+    res = run_root(cmd, timeout=8)
     if res.returncode != 0 or not res.stdout.strip():
         return
 
-    now = time.time()
     for chunk in res.stdout.split("===HB:"):
         if "===" not in chunk:
             continue
@@ -1664,54 +1759,7 @@ def poll_file_heartbeats(wd_state: WatchdogState, accounts: list[dict], hb_timeo
             mtime = float(mt_str.strip())
         except ValueError:
             continue
-        if mtime <= 0 or (now - mtime) > (hb_timeout + 15):
-            continue
-
-        body = body.strip()
-        ident = uid = pid = gid = job = extra = ""
-        st_flag = "ok"
-        try:
-            data = json.loads(body)
-            ident = str(data.get("id") or data.get("user") or "").strip()
-            uid = str(data.get("uid") or "").strip()
-            pid = str(data.get("pid") or "").strip()
-            gid = str(data.get("gid") or "").strip()
-            job = str(data.get("job") or "").strip()
-            extra = str(data.get("info") or "").strip()
-            st_flag = str(data.get("status") or "ok").strip()
-        except Exception:
-            m_uid = re.search(r"rj_hb_(\d+)\.json$", fpath.strip())
-            if m_uid:
-                uid = m_uid.group(1)
-
-        pkg_hint = ""
-        m_pkg = re.search(r"/(?:data/data|Android/data)/([^/]+)/", fpath)
-        if m_pkg:
-            pkg_hint = m_pkg.group(1)
-
-        if not ident and not uid and not pkg_hint:
-            continue
-
-        ok, first_ping, detail = wd_state.record_ping(
-            ident,
-            uid,
-            pkg_hint,
-            extra=extra,
-            source="file",
-            ping_ts=mtime,
-            place_id=pid,
-            universe_id=gid,
-            job_id=job,
-            status_flag=st_flag,
-        )
-        if ok:
-            if st_flag == "teleporting":
-                if first_ping or verbose_ping:
-                    log(f"[TELEPORT-FILE] {detail}")
-            elif st_flag == "disconnected":
-                log(f"[DISCONNECT-FILE] {detail}")
-            elif first_ping or verbose_ping:
-                log(f"[PING-OK] {detail} (id={ident or '?'} uid={uid or '?'})")
+        _ingest_heartbeat_entry(wd_state, fpath.strip(), mtime, body, now, hb_timeout, verbose_ping)
 
 
 def poll_presence_api(wd_state: WatchdogState, accounts: list[dict]) -> None:
@@ -2255,6 +2303,7 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
 
     last_status_print = 0.0
     last_presence_poll = 0.0
+    last_log_scan: dict[str, float] = {}
     last_any_launch = time.time()
 
     try:
@@ -2324,8 +2373,9 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                         if auto_restart_sec > 0 and (now - last_launch) >= auto_restart_sec:
                             reason = f"reset dinh ky moi {auto_restart_sec / 60:.0f} phut"
 
-                        # Local Roblox log inspection (detects both active teleports & fatal error codes 277/267/278/279)
-                        if not reason and has_root:
+                        # Local Roblox log inspection (throttled every 25s to keep cloudphone CPU/IO near zero)
+                        if not reason and has_root and (now - last_log_scan.get(pkg, 0.0)) >= 25.0:
+                            last_log_scan[pkg] = now
                             log_state, log_detail, log_mtime = check_roblox_log_state(pkg, last_launch)
                             if log_state == "teleporting":
                                 if wd_state.mark_teleporting(pkg, event_ts=log_mtime, reason="log_teleport"):
@@ -2338,12 +2388,12 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                                         wd_state.status[pkg]["log_disconnect_label"] = log_detail
                                         log_disc_since = now
                                         log_disc_label = log_detail
-                                if (now - log_disc_since) >= 30.0:
-                                    reason = f"log Roblox bao ngat ket noi ({log_disc_label})"
                             elif log_disc_since > 0.0:
                                 with wd_state.lock:
                                     wd_state.status[pkg]["log_disconnect_since"] = 0.0
                                     wd_state.status[pkg]["log_disconnect_label"] = ""
+                        if not reason and log_disc_since > 0.0 and (now - log_disc_since) >= 30.0:
+                            reason = f"log Roblox bao ngat ket noi ({log_disc_label})"
 
                         # Heartbeat checks
                         if not reason and detection_mode == "heartbeat":
