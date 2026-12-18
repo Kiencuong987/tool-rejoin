@@ -307,6 +307,35 @@ def fetch_roblox_username_by_id(user_id: str) -> str:
     return ""
 
 
+def fetch_roblox_id_by_username(username: str) -> str:
+    """Resolve Roblox Username to numeric UserId via public Roblox Users API."""
+    clean = str(username or "").strip()
+    if not clean or clean.isdigit() or clean.startswith("Clone ") or "." in clean:
+        return ""
+    url = "https://users.roblox.com/v1/usernames/users"
+    body = json.dumps({"usernames": [clean], "excludeBannedUsers": False}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                items = data.get("data") or []
+                if items and items[0].get("id"):
+                    return str(items[0]["id"]).strip()
+    except Exception:
+        return ""
+    return ""
+
+
 def fetch_authenticated_user_by_cookie(cookie: str) -> dict:
     """Validate a .ROBLOSECURITY cookie via Roblox API and return user_id/username."""
     clean = cookie.strip()
@@ -738,11 +767,15 @@ def extract_account_identity(pkg: str, resolve_api: bool = True) -> dict:
                 found["username"] = auth_info["username"]
                 found["source"] = found["source"] or "CookiesDB"
 
-    # 4) Resolve Username from numeric UserId via public Users API
+    # 4) Resolve Username <-> UserId via public Users API if one half is missing
     if resolve_api and found["user_id"] and not found["username"]:
         api_name = fetch_roblox_username_by_id(found["user_id"])
         if api_name:
             found["username"] = api_name
+    elif resolve_api and found["username"] and not found["user_id"]:
+        api_uid = fetch_roblox_id_by_username(found["username"])
+        if api_uid:
+            found["user_id"] = api_uid
 
     return found
 
@@ -966,6 +999,28 @@ def self_update_from_github(config_path: str) -> int:
         except Exception as exc:
             print(f"[ERR] Loi tai {fname}: {exc}")
             return 1
+
+    # Migrate old default timeouts cleanly & backfill missing user_id from username
+    cfg_changed = False
+    if cfg.get("grace_period_sec") == 95:
+        cfg["grace_period_sec"] = 100
+        cfg_changed = True
+    if cfg.get("heartbeat_timeout_sec") == 75:
+        cfg["heartbeat_timeout_sec"] = 120
+        cfg_changed = True
+    if cfg.get("presence_offline_strikes") == 3:
+        cfg["presence_offline_strikes"] = 4
+        cfg_changed = True
+    for acc in cfg.get("accounts", []):
+        if not str(acc.get("user_id") or "").strip().isdigit():
+            cand_name = str(acc.get("heartbeat_id") or acc.get("name") or "").strip()
+            uid = fetch_roblox_id_by_username(cand_name)
+            if uid:
+                acc["user_id"] = uid
+                cfg_changed = True
+                print(f"  [OK] Tu dong bo sung UserId={uid} cho {cand_name}")
+    if cfg_changed:
+        save_config(config_path, cfg)
 
     if bool(cfg.get("auto_sync_delta_heartbeat", True)):
         synced = sync_heartbeat_to_delta(
@@ -2015,6 +2070,11 @@ def resolve_accounts_runtime(cfg: dict) -> list[dict]:
                         acc["name"] = ident["username"]
                     if ident["cookie"] and not acc.get("cookie"):
                         acc["_runtime_cookie"] = ident["cookie"]
+                if not str(acc.get("user_id") or "").strip().isdigit():
+                    cand_name = str(acc.get("heartbeat_id") or acc.get("name") or "").strip()
+                    resolved_uid = fetch_roblox_id_by_username(cand_name)
+                    if resolved_uid:
+                        acc["user_id"] = resolved_uid
                 log(
                     f"[ACCOUNT] {acc['package']} -> "
                     f"Name: {acc.get('heartbeat_id') or '?'} | UserId: {acc.get('user_id') or '?'}"
