@@ -760,6 +760,25 @@ def is_package_running(pkg: str) -> bool:
     return res_ps.returncode == 0 and bool(res_ps.stdout.strip())
 
 
+def get_package_rss_mb(pkg: str) -> int:
+    """Return approximate resident memory (MB) of pkg via /proc/<pid>/status, or -1 if unavailable."""
+    has_root, _ = detect_root_mode()
+    if not has_root:
+        return -1
+    q_pkg = shlex.quote(pkg)
+    cmd = (
+        f'P=$(pidof {q_pkg} 2>/dev/null | awk \'{{print $1}}\'); '
+        'if [ -n "$P" ] && [ -r "/proc/$P/status" ]; then '
+        'awk \'/VmRSS:/ {print $2}\' "/proc/$P/status"; fi'
+    )
+    res = run_root(cmd, timeout=6)
+    if res.returncode == 0:
+        kb_str = res.stdout.replace("\r", "").strip()
+        if kb_str.isdigit():
+            return max(0, int(kb_str) // 1024)
+    return -1
+
+
 def clear_package_cache(pkg: str) -> None:
     """Safely trim Roblox cache directories without touching login/cookies/settings."""
     has_root, _ = detect_root_mode()
@@ -1820,7 +1839,23 @@ def perform_rejoin(
         log(f"[NET-WAIT] Mat mang tam thoi, tam hoan rejoin {name} ({pkg}) cho den khi co mang lai...")
         return False
 
-    log(f"[REJOIN] {name} ({pkg}) | Ly do: {reason}")
+    # Ghi kem snapshot chan doan tai thoi diem rejoin de de dang kiem tra nguyen nhan trong rejoin.log
+    snap_txt = ""
+    with wd_state.lock:
+        st = wd_state.status.get(pkg)
+        if st:
+            now = time.time()
+            hb_age = f"{now - st['last_heartbeat']:.0f}s" if st["last_heartbeat"] is not None else "none"
+            p_lbl = PRESENCE_LABELS.get(st["presence_type"], "-") if st["presence_type"] is not None else "-"
+            cur_pl = st["hb_place_id"] or st["presence_place_id"] or "?"
+            up_min = f"{(now - st['last_launch']) / 60:.1f}p" if st["last_launch"] > 0 else "0p"
+            snap_txt = f" | uptime={up_min}, hb_age={hb_age}, place={cur_pl}, P={p_lbl}(strike={st['offline_strikes']})"
+
+    ram_mb = get_package_rss_mb(pkg)
+    if ram_mb >= 0:
+        snap_txt += f", ram={ram_mb}MB"
+
+    log(f"[REJOIN] {name} ({pkg}) | Ly do: {reason}{snap_txt}")
     force_stop_package(pkg)
     if clear_cache:
         clear_package_cache(pkg)
@@ -2144,6 +2179,193 @@ def stop_bg() -> None:
         print(f"[ERR] Khong dung duoc tmux: {res.stderr.strip()}")
 
 
+def evaluate_rejoin_decision(
+    *,
+    now: float,
+    detection_mode: str,
+    has_root: bool,
+    is_running: bool,
+    has_user_id: bool,
+    last_launch: float,
+    effective_grace: float,
+    tele_until: float,
+    last_hb: float | None,
+    ever_hb: bool,
+    hb_timeout: float,
+    disc_sig: str,
+    disc_at: float,
+    p_type: int | None,
+    p_place: str,
+    off_strikes: int,
+    presence_strikes_limit: int,
+    log_disc_since: float,
+    log_disc_label: str,
+    auto_restart_sec: float,
+) -> str | None:
+    """Pure decision engine: prevents 20-min match false rejoins while still catching real crashes/kicks."""
+    # 1) App process crashed / killed by Android LMKD (OOM)
+    if has_root and (now - last_launch) >= 20.0 and not is_running:
+        return "app da tat / crash / OOM"
+
+    # 2) Active server transfer / teleport protection
+    if now < tele_until:
+        return None
+
+    # 3) Explicit in-game disconnect signal from heartbeat.lua (ErrorPrompt / GuiService:GetErrorCode)
+    if disc_sig and disc_at > (last_launch + 10.0):
+        return f"phat hien loi trong game ({disc_sig})"
+
+    # 4) Initial startup grace period
+    if (now - last_launch) < effective_grace:
+        return None
+
+    # 5) Optional user-configured periodic restart
+    if auto_restart_sec > 0 and (now - last_launch) >= auto_restart_sec:
+        return f"reset dinh ky moi {auto_restart_sec / 60:.0f} phut"
+
+    # 6) GOLDEN RULE #1: Fresh heartbeat from inside the match overrides Presence 20m glitch & stale logs!
+    hb_is_fresh = last_hb is not None and (now - last_hb) <= hb_timeout
+    if hb_is_fresh:
+        return None
+
+    # 7) Local Roblox log fatal error (only when Lua heartbeat is NOT actively beating)
+    if log_disc_since > 0.0 and (now - log_disc_since) >= 30.0:
+        return f"log Roblox bao ngat ket noi ({log_disc_label})"
+
+    # 8) Strict heartbeat-only mode
+    if detection_mode == "heartbeat":
+        if last_hb is None:
+            return f"khong nhan duoc heartbeat.lua sau {effective_grace:.0f}s"
+        if (now - last_hb) > hb_timeout:
+            return f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
+        return None
+
+    # 9) Auto mode (when hb is NOT fresh):
+    # GOLDEN RULE #2: If we have a UserId, require Presence offline strikes confirmation instead of 1 transient blip!
+    if detection_mode == "auto":
+        if has_user_id:
+            if off_strikes >= presence_strikes_limit:
+                plabel = PRESENCE_LABELS.get(p_type, "?")
+                extra_p = f" Place={p_place}" if p_type == 2 and p_place else ""
+                hb_note = f", hb_age={now - last_hb:.0f}s" if last_hb is not None else ""
+                return f"Presence bao {plabel}{extra_p} ({off_strikes} lan lien tiep{hb_note})"
+            return None
+        if ever_hb:
+            if last_hb is None:
+                return f"script chua bao lai sau {effective_grace:.0f}s"
+            if (now - last_hb) > hb_timeout:
+                return f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
+        return None
+
+    # 10) Presence-only mode
+    if detection_mode == "presence":
+        if off_strikes >= presence_strikes_limit:
+            plabel = PRESENCE_LABELS.get(p_type, "?")
+            extra_p = f" Place={p_place}" if p_type == 2 and p_place else ""
+            return f"Presence bao {plabel}{extra_p} ({off_strikes} lan lien tiep)"
+
+    return None
+
+
+def run_diagnostics(config_path: str) -> int:
+    """Inspect rejoin.log, Delta Autoexecute/Workspace heartbeat files, process RAM & Presence API."""
+    cfg = ensure_default_config(config_path)
+    base_dir = os.path.dirname(os.path.abspath(config_path))
+    has_root, su_bin = detect_root_mode()
+
+    print("\n============================================")
+    print("  CHAN DOAN LOI REJOIN (rj diag)")
+    print("============================================")
+    print(f"  Root           : {'OK (' + su_bin + ')' if has_root else 'KHONG CO'}")
+    print(f"  Mode           : {cfg.get('detection_mode', 'auto')} | strict_place={cfg.get('strict_place_check', False)}")
+    print(
+        f"  Timeout/Grace  : hb={cfg.get('heartbeat_timeout_sec')}s | grace={cfg.get('grace_period_sec')}s | "
+        f"tele={cfg.get('teleport_grace_sec')}s | strikes={cfg.get('presence_offline_strikes')}x{cfg.get('presence_check_sec')}s"
+    )
+    print(f"  Auto-restart   : {cfg.get('auto_restart_min', 0)} phut")
+
+    # 1) Check Delta Autoexecute script
+    print("\n[1] Delta Autoexecute:")
+    delta_dirs = _find_delta_autoexecute_dirs(accounts=cfg.get("accounts", []))
+    if not delta_dirs:
+        print("  - Khong thay thu muc /sdcard/Delta/Autoexecute")
+    else:
+        for d, _ in delta_dirs:
+            hb_path = os.path.join(d, "rj_heartbeat.lua")
+            if os.path.isfile(hb_path):
+                try:
+                    txt = open(hb_path, "r", encoding="utf-8", errors="replace").read()
+                    has_afk = "ANTI_AFK = true" in txt
+                    has_qot = "queueHeartbeatOnTeleport" in txt
+                    no_http = "USE_HTTP = false" in txt
+                    print(f"  - OK: {hb_path} (AntiAFK={has_afk}, QOT={has_qot}, FileOnly={no_http})")
+                except Exception as exc:
+                    print(f"  - Co file nhung loi doc {hb_path}: {exc}")
+            else:
+                print(f"  - THIEU rj_heartbeat.lua trong {d} (chay 'rj sync-hb')")
+
+    # 2) Check live Workspace heartbeat files
+    print("\n[2] Tin hieu Heartbeat file (Delta/Workspace):")
+    hb_files = sorted(set(
+        glob.glob("/sdcard/Delta/Workspace/rj_hb_*.json")
+        + glob.glob("/sdcard/Delta*/Workspace/rj_hb_*.json")
+        + glob.glob("/sdcard/Download/roblox-rejoin/rj_hb_*.json")
+    ))
+    if not hb_files:
+        print("  - Chua thay file rj_hb_*.json (acc chua vao game hoac Delta chua chay rj_heartbeat.lua)")
+    else:
+        now = time.time()
+        for f in hb_files:
+            try:
+                age = now - os.path.getmtime(f)
+                data = json.loads(open(f, "r", encoding="utf-8", errors="replace").read())
+                print(
+                    f"  - {f}: age={age:.0f}s | status={data.get('status')} | "
+                    f"id={data.get('id')} | place={data.get('pid')} | info={data.get('info') or '-'}"
+                )
+            except Exception as exc:
+                print(f"  - {f}: loi doc ({exc})")
+
+    # 3) Check Roblox process, RAM & Presence API
+    print("\n[3] Process, RAM & Roblox Presence:")
+    accounts = cfg.get("accounts", [])
+    uids = [str(a.get("user_id") or "").strip() for a in accounts if str(a.get("user_id") or "").strip().isdigit()]
+    pres_map = fetch_user_presences(uids) if uids else {}
+    for acc in accounts:
+        pkg = acc.get("package", "")
+        uid = str(acc.get("user_id") or "").strip()
+        running = is_package_running(pkg) if pkg else False
+        ram = get_package_rss_mb(pkg) if running else -1
+        p_info = (pres_map or {}).get(uid, {})
+        p_lbl = PRESENCE_LABELS.get(p_info.get("userPresenceType"), "?") if p_info else "-"
+        print(
+            f"  - {acc.get('name', pkg)} ({pkg}): running={running}, ram={ram}MB, "
+            f"uid={uid or '?'}, Presence={p_lbl}"
+        )
+
+    # 4) Show last 12 [REJOIN] / [DISCONNECT] events from rejoin.log
+    raw_log = str(cfg.get("log_file") or "rejoin.log").strip()
+    log_path = resolve_tool_path(raw_log, base_dir)
+    print(f"\n[4] Lich su ly do REJOIN gan nhat ({log_path}):")
+    if not os.path.exists(log_path):
+        print("  - Chua co file rejoin.log")
+    else:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            hits = [
+                ln.rstrip()
+                for ln in f
+                if any(tag in ln for tag in ("[REJOIN]", "[DISCONNECT", "[TELEPORT", "[LAUNCH-ERR]"))
+            ]
+        if not hits:
+            print("  - Chua ghi nhan lan rejoin nao trong log.")
+        else:
+            for ln in hits[-12:]:
+                print("  " + ln)
+
+    print("============================================")
+    return 0
+
+
 def print_live_status(config_path: str) -> int:
     cfg = ensure_default_config(config_path)
     port = int(cfg.get("port", 8765))
@@ -2350,71 +2572,61 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                     extra_backoff = 30.0 if recent_cnt >= 5 else 0.0
                     effective_grace = grace_period + extra_backoff
                     is_teleporting = now < tele_until
-                    presence_is_ingame = (
-                        p_type == 2
-                        and p_updated > 0.0
-                        and (now - p_updated) <= max(presence_interval * 3.5, 95.0)
+                    hb_is_fresh = last_hb is not None and (now - last_hb) <= hb_timeout
+                    has_user_id = str(acc.get("user_id") or "").strip().isdigit()
+                    running = is_package_running(pkg) if (has_root and (now - last_launch) >= 20.0) else True
+
+                    # Local Roblox log inspection (skip when heartbeat is fresh; throttled every 25s)
+                    if (
+                        has_root
+                        and running
+                        and not is_teleporting
+                        and not hb_is_fresh
+                        and (now - last_launch) >= effective_grace
+                        and (now - last_log_scan.get(pkg, 0.0)) >= 25.0
+                    ):
+                        last_log_scan[pkg] = now
+                        log_state, log_detail, log_mtime = check_roblox_log_state(pkg, last_launch)
+                        if log_state == "teleporting":
+                            if wd_state.mark_teleporting(pkg, event_ts=log_mtime, reason="log_teleport"):
+                                log(f"[TELEPORT-LOG] {acc.get('name', pkg)} dang chuyen server/vao tran, tam dung canh {teleport_grace:.0f}s.")
+                            continue
+                        elif log_state == "error":
+                            with wd_state.lock:
+                                if wd_state.status[pkg]["log_disconnect_since"] == 0.0:
+                                    wd_state.status[pkg]["log_disconnect_since"] = now
+                                    wd_state.status[pkg]["log_disconnect_label"] = log_detail
+                                    log_disc_since = now
+                                    log_disc_label = log_detail
+                        elif log_disc_since > 0.0:
+                            with wd_state.lock:
+                                wd_state.status[pkg]["log_disconnect_since"] = 0.0
+                                wd_state.status[pkg]["log_disconnect_label"] = ""
+                            log_disc_since = 0.0
+                            log_disc_label = ""
+
+                    reason = evaluate_rejoin_decision(
+                        now=now,
+                        detection_mode=detection_mode,
+                        has_root=has_root,
+                        is_running=running,
+                        has_user_id=has_user_id,
+                        last_launch=last_launch,
+                        effective_grace=effective_grace,
+                        tele_until=tele_until,
+                        last_hb=last_hb,
+                        ever_hb=ever_hb,
+                        hb_timeout=hb_timeout,
+                        disc_sig=disc_sig,
+                        disc_at=disc_at,
+                        p_type=p_type,
+                        p_place=p_place,
+                        off_strikes=off_strikes,
+                        presence_strikes_limit=presence_strikes_limit,
+                        log_disc_since=log_disc_since,
+                        log_disc_label=log_disc_label,
+                        auto_restart_sec=auto_restart_sec,
                     )
-
-                    # 3a) Immediate check: dead process (always catch app crash/OOM even during teleport)
-                    if has_root and (now - last_launch) >= 20.0 and not is_package_running(pkg):
-                        reason = "app da tat / crash / OOM"
-                    elif is_teleporting:
-                        # Dang teleport sang tran / server khac: khong bao gio rejoin nham
-                        continue
-                    elif disc_sig and disc_at > (last_launch + 10.0):
-                        reason = f"phat hien loi trong game ({disc_sig})"
-                    elif (now - last_launch) < effective_grace:
-                        continue
-                    else:
-                        reason = None
-
-                        # Scheduled periodic clean restart (anti memory leak for 24/7 UGPhone)
-                        if auto_restart_sec > 0 and (now - last_launch) >= auto_restart_sec:
-                            reason = f"reset dinh ky moi {auto_restart_sec / 60:.0f} phut"
-
-                        # Local Roblox log inspection (throttled every 25s to keep cloudphone CPU/IO near zero)
-                        if not reason and has_root and (now - last_log_scan.get(pkg, 0.0)) >= 25.0:
-                            last_log_scan[pkg] = now
-                            log_state, log_detail, log_mtime = check_roblox_log_state(pkg, last_launch)
-                            if log_state == "teleporting":
-                                if wd_state.mark_teleporting(pkg, event_ts=log_mtime, reason="log_teleport"):
-                                    log(f"[TELEPORT-LOG] {acc.get('name', pkg)} dang chuyen server/vao tran, tam dung canh {teleport_grace:.0f}s.")
-                                continue
-                            elif log_state == "error":
-                                with wd_state.lock:
-                                    if wd_state.status[pkg]["log_disconnect_since"] == 0.0:
-                                        wd_state.status[pkg]["log_disconnect_since"] = now
-                                        wd_state.status[pkg]["log_disconnect_label"] = log_detail
-                                        log_disc_since = now
-                                        log_disc_label = log_detail
-                            elif log_disc_since > 0.0:
-                                with wd_state.lock:
-                                    wd_state.status[pkg]["log_disconnect_since"] = 0.0
-                                    wd_state.status[pkg]["log_disconnect_label"] = ""
-                        if not reason and log_disc_since > 0.0 and (now - log_disc_since) >= 30.0:
-                            reason = f"log Roblox bao ngat ket noi ({log_disc_label})"
-
-                        # Heartbeat checks
-                        if not reason and detection_mode == "heartbeat":
-                            if last_hb is None:
-                                reason = f"khong nhan duoc heartbeat.lua sau {effective_grace:.0f}s"
-                            elif (now - last_hb) > hb_timeout:
-                                reason = f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
-                        elif not reason and detection_mode == "auto" and ever_hb:
-                            # Quan trong: Neu Presence API xac nhan acc VAN DANG InGame (vd: vao tran/server khac ma Delta chua chay lai autoexec) -> KHONG REJOIN!
-                            if not presence_is_ingame:
-                                if last_hb is None:
-                                    reason = f"script chua bao lai sau {effective_grace:.0f}s"
-                                elif (now - last_hb) > hb_timeout:
-                                    reason = f"mat tin hieu script ({now - last_hb:.0f}s > {hb_timeout:.0f}s)"
-
-                        # Presence API checks
-                        if not reason and detection_mode in ("auto", "presence"):
-                            if off_strikes >= presence_strikes_limit:
-                                plabel = PRESENCE_LABELS.get(p_type, "?")
-                                extra_p = f" Place={p_place}" if p_type == 2 and p_place else ""
-                                reason = f"Presence bao {plabel}{extra_p} ({off_strikes} lan lien tiep)"
 
                     if reason:
                         since_any = time.time() - last_any_launch
@@ -2702,11 +2914,12 @@ def interactive_menu(config_path: str) -> int:
         print(" 10. Xem trang thai & log gan nhat")
         print(" 11. Dong bo heartbeat.lua vao Delta Autoexecute")
         print(" 12. Cap nhat tool moi nhat tu GitHub")
+        print(" 13. Chan doan ly do rejoin & kiem tra Delta/RAM (rj diag)")
         print("  0. Thoat")
         print("============================================")
 
         try:
-            choice = input("Nhap so (0-12): ").strip()
+            choice = input("Nhap so (0-13): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             return 0
@@ -2748,10 +2961,12 @@ def interactive_menu(config_path: str) -> int:
                 print("[WARN] Khong tim thay thu muc Delta/Autoexecute (hay mo Delta 1 lan hoac kiem tra quyen /sdcard).")
         elif choice == "12":
             self_update_from_github(config_path)
+        elif choice == "13":
+            run_diagnostics(config_path)
         elif choice == "0":
             return 0
         else:
-            print("Vui long nhap so tu 0 den 12.")
+            print("Vui long nhap so tu 0 den 13.")
 
 
 def main() -> int:
@@ -2760,8 +2975,8 @@ def main() -> int:
         "action",
         nargs="?",
         default="",
-        choices=["", "run", "start", "bg", "stop", "attach", "view", "status", "init", "rejoin", "sync-hb", "update"],
-        help="Optional quick action (run/start/stop/attach/status/init/rejoin/sync-hb/update)",
+        choices=["", "run", "start", "bg", "stop", "attach", "view", "status", "init", "rejoin", "sync-hb", "update", "diag"],
+        help="Optional quick action (run/start/stop/attach/status/init/rejoin/sync-hb/update/diag)",
     )
     parser.add_argument("-c", "--config", default=os.path.join(BASE_DIR, "config.json"), help="Path to config.json")
     parser.add_argument("--run", action="store_true", help="Run watchdog directly (foreground)")
@@ -2772,6 +2987,7 @@ def main() -> int:
     parser.add_argument("--rejoin-now", action="store_true", help="Force rejoin all enabled clones once")
     parser.add_argument("--sync-hb", action="store_true", help="Copy heartbeat.lua into Delta Autoexecute folder(s)")
     parser.add_argument("--update", action="store_true", help="Update tool & heartbeat.lua from GitHub")
+    parser.add_argument("--diag", action="store_true", help="Run diagnostics on rejoin.log, Delta heartbeat & RAM")
     parser.add_argument("--place", default="", help="Set default Place ID (e.g. 8304191830) and save config")
     parser.add_argument("--scan", nargs="?", const="", default=None, help="Scan installed 3rd-party packages")
     parser.add_argument("--init", action="store_true", help="Auto-detect Roblox clones & logged-in accounts")
@@ -2796,6 +3012,11 @@ def main() -> int:
         args.sync_hb = True
     elif args.action == "update":
         args.update = True
+    elif args.action == "diag":
+        args.diag = True
+
+    if args.diag:
+        return run_diagnostics(args.config)
 
     if args.update:
         return self_update_from_github(args.config)

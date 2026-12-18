@@ -1,13 +1,15 @@
 -- C:\Users\MSI\.gemini\antigravity\scratch\roblox-android-rejoin\heartbeat.lua
--- Autoexecute sieu nhe cho Delta Android (khong goi HTTP blocking de tranh do game khi execute)
--- Ghi tin hieu truc tiep ra /sdcard/Delta/Workspace/rj_hb_<UserId>.json (<1ms, khong treo luong)
+-- Autoexecute sieu nhe cho Delta Android:
+-- 1) Heartbeat qua file (/sdcard/Delta/Workspace/rj_hb_<UserId>.json, <1ms, khong do game)
+-- 2) Chong kick AFK 20 phut (Error 278) bang Anti-AFK (disable Idled + VirtualUser)
+-- 3) Bao Teleport sang tran/server khac + tu nap lai qua queue_on_teleport neu Delta khong re-run autoexec
 
 local PORT = 8765
 local INTERVAL = 10
-local USE_HTTP = false -- Delta dung writefile ra /sdcard/Delta/Workspace cuc nhanh, khong can HTTP (tranh do/treo)
+local USE_HTTP = false -- Delta dung writefile cuc nhanh, tranh loi treo luong cua request()
+local ANTI_AFK = true  -- Chong Roblox kick sau 20 phut dung trong tran (Error 278)
 
 task.spawn(function()
-    -- Cho game load xong hoan toan de khong xung dot voi Delta Autoexecute va script farm
     if not game:IsLoaded() then
         pcall(function()
             game.Loaded:Wait()
@@ -24,7 +26,7 @@ task.spawn(function()
         player = Players.LocalPlayer
     end
 
-    -- Chi chan chay trung trong CUNG 1 server (JobId); khi tele sang tran moi tu khoi dong lai
+    -- Chi chan chay trung trong CUNG 1 server (JobId); khi tele sang tran/server moi tu khoi dong lai
     local currentJob = tostring(game.JobId or "") .. "_" .. tostring(game.PlaceId or "")
     if getgenv then
         if getgenv().__RJ_HB_JOB == currentJob and getgenv().__RJ_HB_RUNNING then
@@ -32,6 +34,39 @@ task.spawn(function()
         end
         getgenv().__RJ_HB_JOB = currentJob
         getgenv().__RJ_HB_RUNNING = true
+    end
+
+    -- Anti-AFK 2 lop: vo hieu hoa ket noi Idled cu + gia lap click phai ao moi khi Idled / dinh ky 10 phut
+    local virtualUser = nil
+    if ANTI_AFK then
+        pcall(function()
+            virtualUser = game:GetService("VirtualUser")
+        end)
+
+        pcall(function()
+            if type(getconnections) == "function" then
+                for _, conn in ipairs(getconnections(player.Idled)) do
+                    pcall(function()
+                        if conn.Disable then
+                            conn:Disable()
+                        elseif conn.Disconnect then
+                            conn:Disconnect()
+                        end
+                    end)
+                end
+            end
+        end)
+
+        pcall(function()
+            player.Idled:Connect(function()
+                if virtualUser then
+                    pcall(function()
+                        virtualUser:CaptureController()
+                        virtualUser:ClickButton2(Vector2.new())
+                    end)
+                end
+            end)
+        end)
     end
 
     local hasWriteFile = (type(writefile) == "function")
@@ -124,9 +159,43 @@ task.spawn(function()
     local teleporting = false
     local disconnected = false
     local disconnectReason = ""
+    local queuedOnTeleport = false
+
+    local function queueHeartbeatOnTeleport()
+        if queuedOnTeleport then
+            return
+        end
+        local qot = queue_on_teleport
+            or queueonteleport
+            or (syn and syn.queue_on_teleport)
+            or (fluxus and fluxus.queue_on_teleport)
+        if type(qot) ~= "function" then
+            return
+        end
+        -- Tai lai chinh script rj_heartbeat.lua tu Delta/Autoexecute sau khi tele sang tran (neu Delta khong tu chay lai)
+        local loaderCode = [[
+pcall(function()
+    if type(readfile) == "function" and type(loadstring) == "function" then
+        for _, p in ipairs({"../Autoexecute/rj_heartbeat.lua", "rj_heartbeat.lua"}) do
+            local ok, src = pcall(readfile, p)
+            if ok and type(src) == "string" and #src > 100 then
+                local fn = loadstring(src)
+                if fn then fn() end
+                return
+            end
+        end
+    end
+end)
+]]
+        local ok = pcall(qot, loaderCode)
+        if ok then
+            queuedOnTeleport = true
+        end
+    end
 
     local function reportTeleport(stateName)
         teleporting = true
+        queueHeartbeatOnTeleport()
         sendFile("teleporting", tostring(stateName or "Started"))
         sendHttpAsync("teleport", "teleporting", tostring(stateName or "Started"))
     end
@@ -141,7 +210,7 @@ task.spawn(function()
         sendHttpAsync("disconnect", "disconnected", disconnectReason)
     end
 
-    -- Bat su kien Teleport sang tran / server khac (chi ghi file cuc nhanh, khong block)
+    -- Bat su kien Teleport sang tran / server khac
     pcall(function()
         player.OnTeleport:Connect(function(state)
             if state == Enum.TeleportState.Started
@@ -155,7 +224,7 @@ task.spawn(function()
         end)
     end)
 
-    -- Tach rieng listener CoreGui/GuiService sang luong doc lap de khong bao gio block vong lap chinh
+    -- Tach rieng listener CoreGui/GuiService sang luong doc lap
     task.spawn(function()
         task.wait(3)
         pcall(function()
@@ -208,9 +277,45 @@ task.spawn(function()
     end)
 
     local first = true
+    local lastAfkPulse = os.clock()
+    local errCodeTicks = 0
+    local guiServiceRef = nil
+    pcall(function()
+        guiServiceRef = game:GetService("GuiService")
+    end)
+
     while true do
         if getgenv and getgenv().__RJ_HB_JOB ~= currentJob then
             break
+        end
+
+        -- Kiem tra truc tiep ma loi ket noi tu engine Roblox (khong can CoreGui, tranh sot Error 277/278/267)
+        if not disconnected and not teleporting and guiServiceRef then
+            local okCode, errCode = pcall(function()
+                return guiServiceRef:GetErrorCode()
+            end)
+            if okCode and errCode and errCode ~= Enum.ConnectionError.OK then
+                local errName = tostring(errCode.Name or errCode)
+                if not string.find(string.lower(errName), "teleport", 1, true) then
+                    errCodeTicks = errCodeTicks + 1
+                    if errCodeTicks >= 2 then
+                        reportDisconnect("ConnectionError:" .. errName)
+                    end
+                else
+                    errCodeTicks = 0
+                end
+            else
+                errCodeTicks = 0
+            end
+        end
+
+        -- Giu cho Roblox khong bao gio cham moc 20 phut idle trong tran dai (moi 10 phut)
+        if ANTI_AFK and virtualUser and (os.clock() - lastAfkPulse) >= 600 then
+            lastAfkPulse = os.clock()
+            pcall(function()
+                virtualUser:CaptureController()
+                virtualUser:ClickButton2(Vector2.new())
+            end)
         end
 
         local st = "ok"
@@ -233,12 +338,13 @@ task.spawn(function()
             first = false
             pcall(function()
                 print(string.format(
-                    "[RJ-HB] Active | id=%s | uid=%s | place=%s | file=%s(%s)",
+                    "[RJ-HB] Active | id=%s | uid=%s | place=%s | file=%s(%s) | antiafk=%s",
                     tostring(player.Name),
                     tostring(player.UserId),
                     tostring(game.PlaceId),
                     tostring(okFile),
-                    fileName
+                    fileName,
+                    tostring(ANTI_AFK)
                 ))
             end)
         end
