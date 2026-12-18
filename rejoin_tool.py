@@ -73,6 +73,7 @@ def default_config_dict(place_id: str = DEFAULT_PLACE_ID) -> dict:
         "heartbeat_timeout_sec": 120,
         "grace_period_sec": 100,
         "teleport_grace_sec": 150,
+        "stuck_wave_timeout_sec": 240,
         "strict_place_check": False,
         "launch_stagger_sec": 15,
         "open_app_wait_sec": 10,
@@ -1308,6 +1309,8 @@ class WatchdogState:
                 "hb_place_id": "",
                 "hb_universe_id": "",
                 "hb_job_id": "",
+                "hb_wave": 0,
+                "hb_wave_changed_at": 0.0,
                 "teleport_at": 0.0,
                 "teleporting_until": 0.0,
                 "teleport_from_job": "",
@@ -1430,6 +1433,7 @@ class WatchdogState:
         place_id: str = "",
         universe_id: str = "",
         job_id: str = "",
+        wave: int | str = 0,
         status_flag: str = "ok",
     ) -> tuple[bool, bool, str]:
         """Record heartbeat, teleport, or disconnect event from heartbeat.lua."""
@@ -1469,6 +1473,8 @@ class WatchdogState:
                 st["disconnect_at"] = 0.0
                 st["log_disconnect_since"] = 0.0
                 st["log_disconnect_label"] = ""
+                st["hb_wave"] = 0
+                st["hb_wave_changed_at"] = 0.0
                 st["last_heartbeat"] = max(st["last_heartbeat"] or 0.0, ts)
                 detail = f"{acc_name} ({target_pkg}) TELEPORTING ({extra or 'server transfer'})"
                 first_ping = not was_tele
@@ -1483,15 +1489,29 @@ class WatchdogState:
             else:
                 prev_hb = st["last_heartbeat"]
                 prev_job = st["hb_job_id"]
+                switched_job = bool(clean_job) and bool(prev_job) and clean_job != prev_job
                 if clean_job:
                     st["hb_job_id"] = clean_job
-                first_ping = prev_hb is None or (bool(clean_job) and bool(prev_job) and clean_job != prev_job)
+                first_ping = prev_hb is None or switched_job
                 if prev_hb is None or ts > prev_hb:
                     st["last_heartbeat"] = ts
                 st["extra"] = extra
                 st["offline_strikes"] = 0
                 st["disconnect_signal"] = ""
                 st["disconnect_at"] = 0.0
+
+                # Track current match wave for stuck-wave auto-rejoin (wave == 0 in Lobby -> resets cleanly)
+                try:
+                    wave_int = int(str(wave or "0").strip())
+                except ValueError:
+                    wave_int = 0
+                if wave_int <= 0:
+                    st["hb_wave"] = 0
+                    st["hb_wave_changed_at"] = 0.0
+                elif switched_job or wave_int != st["hb_wave"] or st["hb_wave_changed_at"] == 0.0:
+                    st["hb_wave"] = wave_int
+                    st["hb_wave_changed_at"] = ts
+
                 # Clear teleport protection once fresh ping arrives from the new server
                 if st["teleporting_until"] > 0.0:
                     switched_server = bool(clean_job) and clean_job != st["teleport_from_job"]
@@ -1556,6 +1576,8 @@ class WatchdogState:
             st["last_launch"] = now
             st["last_heartbeat"] = None
             st["hb_job_id"] = ""
+            st["hb_wave"] = 0
+            st["hb_wave_changed_at"] = 0.0
             st["teleport_at"] = 0.0
             st["teleporting_until"] = 0.0
             st["teleport_from_job"] = ""
@@ -1589,6 +1611,8 @@ class WatchdogState:
                     "offline_strikes": st["offline_strikes"],
                     "hb_active": st["ever_received_hb"],
                     "hb_age_sec": round(now - hb, 1) if hb is not None else None,
+                    "wave": st["hb_wave"],
+                    "wave_age_sec": round(now - st["hb_wave_changed_at"], 1) if st["hb_wave"] > 0 and st["hb_wave_changed_at"] > 0 else 0,
                     "launch_age_sec": round(now - st["last_launch"], 1) if st["last_launch"] > 0 else None,
                     "rejoin_count": st["rejoin_count"],
                     "last_reason": st["last_reason"],
@@ -1610,7 +1634,7 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
             self.end_headers()
             self.wfile.write(body)
 
-        def _handle_event(self, endpoint: str, ident: str, uid: str, pkg: str, pid: str, gid: str, job: str, extra: str, status_flag: str) -> None:
+        def _handle_event(self, endpoint: str, ident: str, uid: str, pkg: str, pid: str, gid: str, job: str, wave: str, extra: str, status_flag: str) -> None:
             if endpoint == "/teleport" or status_flag == "teleporting":
                 st_flag = "teleporting"
             elif endpoint == "/disconnect" or status_flag == "disconnected":
@@ -1627,6 +1651,7 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
                 place_id=pid,
                 universe_id=gid,
                 job_id=job,
+                wave=wave,
                 status_flag=st_flag,
             )
             if ok:
@@ -1652,9 +1677,10 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
                 pid = (qs.get("pid") or qs.get("placeId") or [""])[0]
                 gid = (qs.get("gid") or qs.get("gameId") or [""])[0]
                 job = (qs.get("job") or qs.get("jobId") or [""])[0]
+                wave = (qs.get("wave") or ["0"])[0]
                 extra = (qs.get("info") or qs.get("msg") or [""])[0]
                 st_flag = (qs.get("status") or ["ok"])[0]
-                self._handle_event(parsed.path, ident, uid, pkg, pid, gid, job, extra, st_flag)
+                self._handle_event(parsed.path, ident, uid, pkg, pid, gid, job, wave, extra, st_flag)
                 return
 
             if parsed.path == "/status":
@@ -1684,6 +1710,7 @@ def make_handler(wd_state: WatchdogState, verbose_ping: bool):
                 str(data.get("pid") or data.get("placeId") or ""),
                 str(data.get("gid") or data.get("gameId") or ""),
                 str(data.get("job") or data.get("jobId") or ""),
+                str(data.get("wave") or "0"),
                 str(data.get("info") or data.get("msg") or ""),
                 str(data.get("status") or "ok"),
             )
@@ -1708,6 +1735,7 @@ def _ingest_heartbeat_entry(
 
     body = body.strip()
     ident = uid = pid = gid = job = extra = ""
+    wave_val = 0
     st_flag = "ok"
     try:
         data = json.loads(body)
@@ -1716,6 +1744,7 @@ def _ingest_heartbeat_entry(
         pid = str(data.get("pid") or "").strip()
         gid = str(data.get("gid") or "").strip()
         job = str(data.get("job") or "").strip()
+        wave_val = data.get("wave") or 0
         extra = str(data.get("info") or "").strip()
         st_flag = str(data.get("status") or "ok").strip()
     except Exception:
@@ -1741,6 +1770,7 @@ def _ingest_heartbeat_entry(
         place_id=pid,
         universe_id=gid,
         job_id=job,
+        wave=wave_val,
         status_flag=st_flag,
     )
     if ok:
@@ -2261,8 +2291,11 @@ def evaluate_rejoin_decision(
     log_disc_since: float,
     log_disc_label: str,
     auto_restart_sec: float,
+    hb_wave: int = 0,
+    hb_wave_changed_at: float = 0.0,
+    stuck_wave_timeout_sec: float = 240.0,
 ) -> str | None:
-    """Pure decision engine: prevents 20-min match false rejoins while still catching real crashes/kicks."""
+    """Pure decision engine: prevents 20-min match false rejoins while catching stuck waves & real crashes/kicks."""
     # 1) App process crashed / killed by Android LMKD (OOM)
     if has_root and (now - last_launch) >= 20.0 and not is_running:
         return "app da tat / crash / OOM"
@@ -2283,8 +2316,19 @@ def evaluate_rejoin_decision(
     if auto_restart_sec > 0 and (now - last_launch) >= auto_restart_sec:
         return f"reset dinh ky moi {auto_restart_sec / 60:.0f} phut"
 
-    # 6) GOLDEN RULE #1: Fresh heartbeat from inside the match overrides Presence 20m glitch & stale logs!
+    # 5b) Stuck Wave auto-rejoin (e.g., Wave 37 stuck with 1 unkillable regen enemy in Summer Hunt)
     hb_is_fresh = last_hb is not None and (now - last_hb) <= hb_timeout
+    if (
+        stuck_wave_timeout_sec > 0
+        and hb_is_fresh
+        and hb_wave > 0
+        and hb_wave_changed_at > 0.0
+        and (now - hb_wave_changed_at) >= stuck_wave_timeout_sec
+    ):
+        stuck_sec = now - hb_wave_changed_at
+        return f"ket Wave {hb_wave} qua lau ({stuck_sec:.0f}s >= {stuck_wave_timeout_sec:.0f}s)"
+
+    # 6) GOLDEN RULE #1: Fresh heartbeat from inside the match overrides Presence 20m glitch & stale logs!
     if hb_is_fresh:
         return None
 
@@ -2340,7 +2384,8 @@ def run_diagnostics(config_path: str) -> int:
     print(f"  Mode           : {cfg.get('detection_mode', 'auto')} | strict_place={cfg.get('strict_place_check', False)}")
     print(
         f"  Timeout/Grace  : hb={cfg.get('heartbeat_timeout_sec')}s | grace={cfg.get('grace_period_sec')}s | "
-        f"tele={cfg.get('teleport_grace_sec')}s | strikes={cfg.get('presence_offline_strikes')}x{cfg.get('presence_check_sec')}s"
+        f"tele={cfg.get('teleport_grace_sec')}s | stuck_wave={cfg.get('stuck_wave_timeout_sec', 240)}s | "
+        f"strikes={cfg.get('presence_offline_strikes')}x{cfg.get('presence_check_sec')}s"
     )
     print(f"  Auto-restart   : {cfg.get('auto_restart_min', 0)} phut")
 
@@ -2380,7 +2425,7 @@ def run_diagnostics(config_path: str) -> int:
                 age = now - os.path.getmtime(f)
                 data = json.loads(open(f, "r", encoding="utf-8", errors="replace").read())
                 print(
-                    f"  - {f}: age={age:.0f}s | status={data.get('status')} | "
+                    f"  - {f}: age={age:.0f}s | status={data.get('status')} | wave={data.get('wave', 0)} | "
                     f"id={data.get('id')} | place={data.get('pid')} | info={data.get('info') or '-'}"
                 )
             except Exception as exc:
@@ -2442,10 +2487,11 @@ def print_live_status(config_path: str) -> int:
     print(f"\n=== TRANG THAI REJOIN (Port {port} | {len(rows)} clone) ===")
     for r in rows:
         hb = f"{r['hb_age_sec']}s" if r.get("hb_age_sec") is not None else ("cho" if r.get("hb_active") else "off")
+        w_txt = f" | Wave: {r['wave']} ({r['wave_age_sec']:.0f}s)" if r.get("wave", 0) > 0 else ""
         print(
             f"- {r['name']} ({r['package']})\n"
             f"  Game: {r['target_place_id']} | Presence: {r['presence']} (strike:{r['offline_strikes']}) | "
-            f"HB: {hb} | RJ: {r['rejoin_count']} | Last: {r['last_reason']}"
+            f"HB: {hb}{w_txt} | RJ: {r['rejoin_count']} | Last: {r['last_reason']}"
         )
     return 0
 
@@ -2500,6 +2546,7 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
     hb_timeout = max(30.0, float(cfg.get("heartbeat_timeout_sec", 120)))
     grace_period = max(30.0, float(cfg.get("grace_period_sec", 100)))
     teleport_grace = max(45.0, float(cfg.get("teleport_grace_sec", 150)))
+    stuck_wave_timeout = max(0.0, float(cfg.get("stuck_wave_timeout_sec", 240)))
     strict_place_check = bool(cfg.get("strict_place_check", False))
     launch_stagger = max(2.0, float(cfg.get("launch_stagger_sec", 15)))
     open_app_wait = max(0.0, float(cfg.get("open_app_wait_sec", 10)))
@@ -2617,6 +2664,8 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                         last_launch = st["last_launch"]
                         last_hb = st["last_heartbeat"]
                         ever_hb = st["ever_received_hb"]
+                        hb_wave = st["hb_wave"]
+                        hb_wave_changed_at = st["hb_wave_changed_at"]
                         tele_until = st["teleporting_until"]
                         disc_sig = st["disconnect_signal"]
                         disc_at = st["disconnect_at"]
@@ -2686,6 +2735,9 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                         log_disc_since=log_disc_since,
                         log_disc_label=log_disc_label,
                         auto_restart_sec=auto_restart_sec,
+                        hb_wave=hb_wave,
+                        hb_wave_changed_at=hb_wave_changed_at,
+                        stuck_wave_timeout_sec=stuck_wave_timeout,
                     )
 
                     if reason:
@@ -2708,11 +2760,12 @@ def run_watchdog(config_path: str, force_rejoin_once: bool = False) -> int:
                 parts = []
                 for r in rows:
                     tele_tag = f",TELE:{r['teleporting_sec']}s" if r.get("teleporting_sec", 0) > 0 else ""
+                    wave_tag = f",W:{r['wave']}({r['wave_age_sec']:.0f}s)" if r.get("wave", 0) > 0 else ""
                     if r["hb_active"]:
                         hb_txt = f"{r['hb_age_sec']}s" if r["hb_age_sec"] is not None else "cho"
-                        parts.append(f"{r['name']}[P:{r['presence']},HB:{hb_txt}{tele_tag},RJ:{r['rejoin_count']}]")
+                        parts.append(f"{r['name']}[P:{r['presence']},HB:{hb_txt}{wave_tag}{tele_tag},RJ:{r['rejoin_count']}]")
                     else:
-                        parts.append(f"{r['name']}[P:{r['presence']}{tele_tag},RJ:{r['rejoin_count']}]")
+                        parts.append(f"{r['name']}[P:{r['presence']}{wave_tag}{tele_tag},RJ:{r['rejoin_count']}]")
                 log("[STATUS] " + " | ".join(parts))
 
     except KeyboardInterrupt:
@@ -2849,6 +2902,7 @@ def menu_advanced_settings(config_path: str) -> None:
             for key, prompt in (
                 ("grace_period_sec", "Thoi gian cho load game sau khi mo (s, mac dinh 100): "),
                 ("teleport_grace_sec", "Thoi gian bao ve khi dang tele vao tran (s, mac dinh 150): "),
+                ("stuck_wave_timeout_sec", "Rejoin neu ket cung 1 Wave qua lau (s, mac dinh 240 = 4p, 0 = tat): "),
                 ("presence_check_sec", "Chu ky kiem tra Presence API (s, mac dinh 25): "),
                 ("presence_offline_strikes", "So lan offline lien tiep moi rejoin (mac dinh 4): "),
                 ("heartbeat_timeout_sec", "Timeout heartbeat.lua (s, mac dinh 120): "),

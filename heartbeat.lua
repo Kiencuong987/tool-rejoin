@@ -72,6 +72,70 @@ task.spawn(function()
     local hasWriteFile = (type(writefile) == "function")
     local fileName = "rj_hb_" .. tostring(player.UserId) .. ".json"
     local httpDisabled = (not USE_HTTP) and hasWriteFile
+    local cachedWaveLabel = nil
+    local lastWaveScan = 0
+
+    local function parseWaveText(txt)
+        if type(txt) ~= "string" or #txt == 0 or #txt > 32 then
+            return 0
+        end
+        local trimmed = string.match(txt, "^%s*(.-)%s*$")
+        local numStr = string.match(trimmed, "^[Ww]ave%s*[:#%-]?%s*(%d+)$")
+        if numStr then
+            return tonumber(numStr) or 0
+        end
+        return 0
+    end
+
+    local function getCurrentWave()
+        -- 1) Uu tien doc truc tiep tu workspace._DATA.WaveNum (Anime Adventures)
+        local okData, dataWave = pcall(function()
+            local dataFolder = workspace:FindFirstChild("_DATA")
+            if dataFolder then
+                local wn = dataFolder:FindFirstChild("WaveNum") or dataFolder:FindFirstChild("Wave")
+                if wn and type(wn.Value) == "number" and wn.Value > 0 then
+                    return math.floor(wn.Value)
+                end
+            end
+            return 0
+        end)
+        if okData and type(dataWave) == "number" and dataWave > 0 then
+            return dataWave
+        end
+
+        -- 2) Fallback: doc TextLabel "Wave 37" trong PlayerGui (co cache de khong ton CPU)
+        local okUi, uiWave = pcall(function()
+            if cachedWaveLabel and cachedWaveLabel.Parent then
+                local w = parseWaveText(cachedWaveLabel.Text)
+                if w > 0 then
+                    return w
+                end
+            end
+            local nowClock = os.clock()
+            if (nowClock - lastWaveScan) < 20 then
+                return 0
+            end
+            lastWaveScan = nowClock
+            local pgui = player:FindFirstChild("PlayerGui")
+            if not pgui then
+                return 0
+            end
+            for _, inst in ipairs(pgui:GetDescendants()) do
+                if inst:IsA("TextLabel") and inst.Visible then
+                    local w = parseWaveText(inst.Text)
+                    if w > 0 then
+                        cachedWaveLabel = inst
+                        return w
+                    end
+                end
+            end
+            return 0
+        end)
+        if okUi and type(uiWave) == "number" and uiWave > 0 then
+            return uiWave
+        end
+        return 0
+    end
 
     local function getRequestFn()
         return request
@@ -81,7 +145,7 @@ task.spawn(function()
             or (fluxus and fluxus.request)
     end
 
-    local function sendFile(status, errMsg)
+    local function sendFile(status, errMsg, waveNum)
         if not hasWriteFile then
             return false
         end
@@ -92,6 +156,7 @@ task.spawn(function()
                 pid = tostring(game.PlaceId),
                 gid = tostring(game.GameId),
                 job = tostring(game.JobId),
+                wave = tonumber(waveNum) or 0,
                 status = tostring(status or "ok"),
                 info = string.sub(tostring(errMsg or ""), 1, 160),
                 ts = os.time(),
@@ -101,7 +166,7 @@ task.spawn(function()
         return ok
     end
 
-    local function sendHttpAsync(endpoint, status, errMsg)
+    local function sendHttpAsync(endpoint, status, errMsg, waveNum)
         if httpDisabled then
             return
         end
@@ -116,6 +181,7 @@ task.spawn(function()
                 .. "&pid=" .. HttpService:UrlEncode(tostring(game.PlaceId))
                 .. "&gid=" .. HttpService:UrlEncode(tostring(game.GameId))
                 .. "&job=" .. HttpService:UrlEncode(tostring(game.JobId))
+                .. "&wave=" .. tostring(tonumber(waveNum) or 0)
                 .. "&status=" .. HttpService:UrlEncode(tostring(status or "ok"))
             if errMsg and errMsg ~= "" then
                 qs = qs .. "&info=" .. HttpService:UrlEncode(string.sub(tostring(errMsg), 1, 160))
@@ -331,17 +397,19 @@ end)
             info = "in_progress"
         end
 
-        local okFile = sendFile(st, info)
-        sendHttpAsync(ep, st, info)
+        local curWave = getCurrentWave()
+        local okFile = sendFile(st, info, curWave)
+        sendHttpAsync(ep, st, info, curWave)
 
         if first then
             first = false
             pcall(function()
                 print(string.format(
-                    "[RJ-HB] Active | id=%s | uid=%s | place=%s | file=%s(%s) | antiafk=%s",
+                    "[RJ-HB] Active | id=%s | uid=%s | place=%s | wave=%d | file=%s(%s) | antiafk=%s",
                     tostring(player.Name),
                     tostring(player.UserId),
                     tostring(game.PlaceId),
+                    curWave,
                     tostring(okFile),
                     fileName,
                     tostring(ANTI_AFK)

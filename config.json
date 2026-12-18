@@ -7,6 +7,7 @@
   "heartbeat_timeout_sec": 120,
   "grace_period_sec": 100,
   "teleport_grace_sec": 150,
+  "stuck_wave_timeout_sec": 240,
   "strict_place_check": false,
   "launch_stagger_sec": 15,
   "open_app_wait_sec": 10,
